@@ -5,17 +5,39 @@ import http from 'node:http';
 import net from 'node:net';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 
 const MAX_FRAME = 8 * 1024 * 1024;
 const MAX_SELECTED = 256;
 const RESOURCE_URI = 'ui://co2-desktop-bridge/status.html';
+const run = promisify(execFile);
 const failure = code => Object.assign(new Error(code), { code });
 const READ_SIZE_ERRORS = new Set([
   'Thread history exceeds the read size limit. Try fewer turns. A single oversized turn cannot be read by this tool.',
   'Thread history exceeds the read size limit. Update Codex to use paginated history reads.',
+  'Thread item pages exceed their shared size limit',
   'Tool response exceeds the size limit. Request fewer turns or omit outputs. A single oversized turn cannot be returned by this tool.',
 ]);
 const isReadSizeError = value => typeof value === 'string' && READ_SIZE_ERRORS.has(value);
+const READ_CURSOR_ERRORS = new Set([
+  "Item cursor does not match this thread's history",
+  'Item cursor no longer matches this turn',
+]);
+// Recognize only the Desktop tool's fixed errors. Messages may include a
+// conversation ID or host names; classify them without forwarding that text.
+function readFailureCode(value) {
+  if (isReadSizeError(value)) return 'DESKTOP_APP_RESPONSE_TOO_LARGE';
+  if (typeof value !== 'string') return null;
+  if (READ_CURSOR_ERRORS.has(value)) return 'DESKTOP_APP_READ_CURSOR_INVALID';
+  if (value === 'Thread history did not return full turn items') return 'DESKTOP_APP_READ_HISTORY_INCOMPLETE';
+  if (value.startsWith('read_thread received invalid arguments: ') && value.endsWith('.')) return 'DESKTOP_APP_READ_ARGUMENTS_REJECTED';
+  if (/^No Codex thread found for threadId: [A-Za-z0-9_-]{1,200}$/.test(value)
+    || /^Could not determine whether Codex thread [A-Za-z0-9_-]{1,200} exists\. Unavailable or failed hosts: [\s\S]+$/.test(value)) {
+    return 'DESKTOP_APP_READ_THREAD_UNAVAILABLE';
+  }
+  return null;
+}
 const WAITING_ERRORS = new Set(['ENOENT', 'manager_connection_failed', 'manager_connection_closed', 'manager_handshake_timeout']);
 const UNAVAILABLE_ERRORS = new Set([
   'invalid_runtime_directory', 'unsafe_runtime_directory', 'unsafe_bridge_descriptor', 'invalid_bridge_descriptor',
@@ -39,15 +61,33 @@ function startResult(error) {
 
 export async function readBridgeDescriptor(runtimeDir) {
   if (!path.isAbsolute(runtimeDir ?? '')) throw failure('invalid_runtime_directory');
+  const windows = process.platform === 'win32';
   const directory = await fs.lstat(runtimeDir);
-  if (!directory.isDirectory() || directory.isSymbolicLink() || (directory.mode & 0o077)
+  if (!directory.isDirectory() || directory.isSymbolicLink() || (!windows && (directory.mode & 0o077))
     || (process.getuid && directory.uid !== process.getuid())
     || await fs.realpath(runtimeDir) !== path.resolve(runtimeDir)) throw failure('unsafe_runtime_directory');
-  const handle = await fs.open(path.join(runtimeDir, 'desktop-app-bridge.json'), constants.O_RDONLY | constants.O_NOFOLLOW);
+  const descriptor = path.join(runtimeDir, 'desktop-app-bridge.json');
+  if (windows) {
+    // The plugin is self-contained. Use the packaged native helper to check
+    // ownership and DACLs, since Windows does not implement POSIX mode bits.
+    const executable = process.env.CO2_BRIDGE_PLATFORM;
+    if (!path.isAbsolute(executable ?? '') || !/\.exe$/i.test(executable)) throw failure('unsafe_bridge_descriptor');
+    await fs.lstat(descriptor);
+    const check = async (target, kind) => {
+      const { stdout } = await run(executable, ['--co2-platform', 'check-path', target, kind],
+        { timeout: 10000, maxBuffer: 16384, windowsHide: true, encoding: 'utf8' });
+      if (JSON.parse(stdout)?.ok !== true) throw failure('unsafe_bridge_descriptor');
+    };
+    try {
+      await check(runtimeDir, 'private-directory');
+      await check(descriptor, 'private-file');
+    } catch { throw failure('unsafe_bridge_descriptor'); }
+  }
+  const handle = await fs.open(descriptor, constants.O_RDONLY | constants.O_NOFOLLOW);
   let value;
   try {
     const info = await handle.stat();
-    if (!info.isFile() || info.size > 4096 || (info.mode & 0o077)
+    if (!info.isFile() || info.size > 4096 || (!windows && (info.mode & 0o077))
       || (process.getuid && info.uid !== process.getuid())) throw failure('unsafe_bridge_descriptor');
     value = JSON.parse(await handle.readFile('utf8'));
   } finally { await handle.close(); }
@@ -87,7 +127,8 @@ export function createNativeDesktopClient(pipePath) {
         try {
           const response = JSON.parse(pending.subarray(4, 4 + size).toString('utf8'));
           if (response.id !== 1) return finish(failure('desktop_rpc_failed'));
-          if (response.error) return finish(failure(isReadSizeError(response.error.message) ? 'DESKTOP_APP_RESPONSE_TOO_LARGE' : 'desktop_rpc_failed'));
+          if (response.error) return finish(failure(readFailureCode(response.error.message)
+            ?? (response.error.code === -32602 ? 'DESKTOP_APP_READ_ARGUMENTS_REJECTED' : 'desktop_rpc_failed')));
           finish(null, response.result);
         } catch { finish(failure('invalid_desktop_response')); }
       });
@@ -100,11 +141,17 @@ function normalizeReadOptions(value) {
   const result = {};
   for (const [key, item] of Object.entries(value)) {
     if (key === 'cursor' && typeof item === 'string' && item.length <= 8192) result[key] = item;
+    else if (key === 'itemCursor' && typeof item === 'string' && item.length > 0 && item.length <= 8192) result[key] = item;
+    else if (key === 'turnId' && typeof item === 'string' && item.length > 0 && item.length <= 512 && !/[\u0000-\u001f\u007f]/u.test(item)) result[key] = item;
+    else if (key === 'itemLimit' && Number.isInteger(item) && item >= 1 && item <= 100) result[key] = item;
     else if (key === 'turnLimit' && Number.isInteger(item) && item >= 1 && item <= 10) result[key] = item;
     else if (['includeTurns', 'includeOutputs'].includes(key) && typeof item === 'boolean') result[key] = item;
     else if (key === 'maxOutputCharsPerItem' && Number.isInteger(item) && item >= 0 && item <= 20000) result[key] = item;
     else throw failure('invalid_read_options');
   }
+  if ((result.itemCursor === undefined) !== (result.turnId === undefined)
+    || result.itemCursor !== undefined && (result.cursor !== undefined || result.turnLimit !== undefined || result.includeTurns === false)
+    || result.itemLimit !== undefined && result.includeTurns === false) throw failure('invalid_read_options');
   return result;
 }
 
@@ -171,22 +218,28 @@ export async function startDesktopBridge({ runtimeDir, sourceThreadId, nativeReq
     pendingIds.add(message.id);
     try {
       if (!selected.has(message.threadId)) throw failure('thread_not_selected');
-      const options = normalizeReadOptions(message.options);
+      const { turnId: expectedTurnId, ...options } = normalizeReadOptions(message.options);
       const result = await nativeRequest('tools/call', {
         arguments: { ...options, threadId: message.threadId, hostId: 'local' },
         callerSource: 'codex', callId: `co2-read-${message.id}`, hostId: 'local', namespace: 'codex_app',
         threadId: sourceThreadId, tool: 'read_thread', turnId: `mcp-turn-${message.id}`,
       });
       if (result?.success !== true) {
-        const oversized = result?.contentItems?.some(item => item.type === 'inputText' && isReadSizeError(item.text));
-        throw failure(oversized ? 'DESKTOP_APP_RESPONSE_TOO_LARGE' : 'desktop_read_failed');
+        const parts = result?.contentItems;
+        const errorText = result?.success === false && Array.isArray(parts) && parts.length === 1 && parts[0]?.type === 'inputText'
+          ? parts[0].text : undefined;
+        throw failure(readFailureCode(errorText) ?? 'desktop_read_failed');
       }
       let page;
       for (const item of result.contentItems ?? []) {
         if (item.type !== 'inputText' || typeof item.text !== 'string') continue;
         try {
           const value = JSON.parse(item.text);
-          if (value?.schemaVersion === 1 && value?.thread?.id === message.threadId && value?.thread?.hostId === 'local') { page = value; break; }
+          const expected = expectedTurnId === undefined
+            ? value?.schemaVersion === 1 && value?.thread?.id === message.threadId && value?.thread?.hostId === 'local'
+            : value?.threadId === message.threadId && value?.turnId === expectedTurnId && Array.isArray(value?.items)
+              && value.items.length <= (options.itemLimit ?? 100);
+          if (expected) { page = value; break; }
         } catch { /* Only the expected structured read result is forwarded. */ }
       }
       if (!page) throw failure('desktop_thread_mismatch');
@@ -215,9 +268,9 @@ export async function startDesktopBridge({ runtimeDir, sourceThreadId, nativeReq
       }
     });
   });
-  send({ type: 'hello', protocol: 1, generation: descriptor.generation, sourceThreadId });
+  send({ type: 'hello', protocol: 1, generation: descriptor.generation, sourceThreadId, itemPaging: true });
   await ready;
-  return { get connected() { return connected; }, generation: descriptor.generation, close };
+  return { get connected() { return connected; }, generation: descriptor.generation, sourceThreadId, close };
 }
 
 /** Keep the genuine Desktop source context across manager credential rotations. */
@@ -240,7 +293,7 @@ export function createDesktopBridgeController({ runtimeDir, nativeRequest, pollM
   }
 
   async function connect(descriptor) {
-    if (bridge?.connected && bridge.generation === descriptor.generation) return;
+    if (bridge?.connected && bridge.generation === descriptor.generation && bridge.sourceThreadId === sourceThreadId) return;
     lastAttemptGeneration = descriptor.generation;
     bridge?.close();
     // An old stream's close callback may schedule a check, but cannot clear a newer stream.

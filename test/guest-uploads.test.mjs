@@ -6,6 +6,7 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
 import { GuestUploads, uploadMessage, attachmentInput, MAX_UPLOAD_BYTES, UPLOAD_CHUNK_BYTES } from '../lib/guest-uploads.mjs';
 import { protectedAttachmentPath } from '../lib/attachment-paths.mjs';
@@ -14,6 +15,7 @@ import { SharedRoom, startOwner, secret } from '../lib/host.mjs';
 import { GuestPermissions } from '../lib/guest-permissions.mjs';
 import { startRelay } from '../lib/relay.mjs';
 import { ScopedThread } from '../lib/scoped-thread.mjs';
+import { sealedGuest } from './helpers/e2ee-peers.mjs';
 
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEUlEQVR4nGP4z8DwH4QZYAwAR8oH+WdZbrcAAAAASUVORK5CYII=', 'base64');
 function fixture(t) {
@@ -92,7 +94,8 @@ test('ownership, quotas, expiry, cancellation, tampering and pre-dispatch revoca
 test('runtime symlinks and permissive runtime directories cannot receive guest bytes', t => {
   if (process.platform === 'win32') return t.skip('POSIX permission fixture');
   const { store, runtime, dir } = fixture(t);
-  fs.mkdirSync(runtime, { mode: 0o755 });
+  fs.mkdirSync(runtime, { mode: 0o700 });
+  fs.chmodSync(runtime, 0o755);
   assert.throws(() => upload(store, 'A', 'x', Buffer.from('a')), /private/);
   fs.rmdirSync(runtime); const outside = path.join(dir, 'outside'); fs.mkdirSync(outside); fs.symlinkSync(outside, runtime);
   assert.throws(() => upload(store, 'A', 'x', Buffer.from('a')), /private/); assert.deepEqual(fs.readdirSync(outside), []);
@@ -145,6 +148,7 @@ async function live(t, requireApproval = false, rpc = new Rpc(), restart) {
   t.after(async () => { room.close(); await relay.close(); });
   async function join(admit = true, sessionId) {
     const ws = new WebSocket(relay.url.replace(/^http/, 'ws')+'/guest', { origin: relay.url }), messages = [];
+    sealedGuest(ws, { key: room.e2eeKey });
     ws.on('message', b => messages.push(JSON.parse(b))); await once(ws, 'open'); t.after(() => ws.terminate());
     ws.send(JSON.stringify({ type: 'join', roomId: room.roomId, inviteToken: room.inviteToken, name: 'Synthetic guest', ...(sessionId && { sessionId }) }));
     const pending = await until(() => messages.find(m => m.type === 'pending')); await until(() => room.guests.has(pending.guestId));
@@ -170,7 +174,7 @@ test('compatible shares enable Desktop uploads by default and only the local man
   const { runtime } = fixture(t), registrationSecret = secret();
   const relay = await startRelay({ registrationSecret });
   const owner = await startOwner({ relayUrl: relay.url, registrationSecret, runtimeDir: runtime,
-    rpcFactory: async () => new QueueRpc(), ownerDir: new URL('../owner', import.meta.url).pathname });
+    rpcFactory: async () => new QueueRpc(), ownerDir: fileURLToPath(new URL('../owner', import.meta.url)) });
   t.after(async () => { await owner.close(); await relay.close(); });
   const messages = [], socket = new WebSocket(owner.baseUrl.replace('http:', 'ws:') + '/owner', { origin: owner.baseUrl });
   t.after(() => socket.terminate()); socket.on('message', bytes => messages.push(JSON.parse(bytes)));
@@ -242,15 +246,23 @@ test('disabling uploads cancels unsent attachments across re-enable, preserves t
   room.setDesktopUploads(false);
   await until(() => guest.messages.slice(before).some(m => m.payload?.type === 'upload-policy' && m.payload.enabled === false));
   assert.ok(guest.messages.slice(before).some(m => m.payload?.type === 'snapshot' && m.payload.desktopUploads === false));
-  assert.ok([pendingId, waitingId].every(id => state(id) === 'rejected')); assert.equal(state(textId), 'pending');
-  assert.equal(room.uploads.items.size, 0);
+  // A message not yet handed to the host is rejected at once. One already in
+  // the host's dispatch is refused by the Desktop, which follows the switch;
+  // either way no attachment is sent (checked below).
+  assert.equal(state(pendingId), 'rejected'); assert.equal(state(textId), 'pending');
+  // Only the in-flight message's file remains until the Desktop refuses it.
+  assert.deepEqual([...room.uploads.items.keys()], [waiting]);
   const stale = proposal('', ready); await until(() => acknowledged(stale, 'rejected'));
   room.setDesktopUploads(true);
   guest.send({ type: 'upload-chunk', uploadId: start.uploadId, index: 0, data: 'dGVzdA==' });
   const retry = proposal('', ready); await until(() => acknowledged(retry, 'rejected'));
   resume(); await decision;
-  assert.equal(rpc.calls.length, 0); assert.equal(state(waitingId), 'rejected');
+  assert.equal(rpc.calls.length, 0); await until(() => state(waitingId) === 'rejected');
+  assert.equal(room.uploads.items.has(waiting), false);
   await room.decide(guest.id + ':' + textId, true); assert.equal(state(textId), 'queued');
+  const queued = room.view().proposals.find(proposal => proposal.requestId === textId);
+  assert.equal(queued.preview, 'Keep this text');
+  assert.equal(queued.text, '');
 });
 
 test('Desktop uploads keep bytes after dispatch while unknown, and remove them on a definitive rejection', async t => {
@@ -266,6 +278,7 @@ test('Desktop uploads keep bytes after dispatch while unknown, and remove them o
     assert.equal(room.proposals.get(guest.id + ':' + requestId)?.status, 'processing');
     assert.ok(fs.existsSync(file));
     finish();
+    // The owner turned uploads off mid-dispatch, so a refusal is that decision.
     await until(() => room.proposals.get(guest.id + ':' + requestId)?.status === outcome);
     assert.equal(fs.existsSync(file), outcome !== 'rejected');
   }
@@ -355,12 +368,13 @@ test('revocation while a previous message is in flight prevents queued attachmen
   guest.send({ type: 'proposal', requestId: randomUUID(), text: 'Hold first input' }); await until(() => rpc.calls.length === 1);
   const requestId = randomUUID(); guest.send({ type: 'proposal', requestId, text: '', attachmentIds: [id] });
   await until(() => room.proposals.has(`${guest.id}:${requestId}`)); room.removeGuest(guest.id); release();
-  await until(() => room.proposals.get(`${guest.id}:${requestId}`)?.status === 'rejected');
+  await until(() => room.proposals.get(`${guest.id}:${requestId}`)?.status === 'failed');
   assert.equal(rpc.calls.length, 1); assert.equal(fs.existsSync(file), false);
 });
 
 test('inaccessible execution environments disable uploads and never accept guest bytes', async t => {
-  const { rpc, room, join } = await live(t); rpc.canUploadAttachments = () => false;
+  const blocked = Object.assign(new Rpc(), { canUploadAttachments: () => false });
+  const { rpc, room, join } = await live(t, false, blocked);
   const guest = await join(), policy = guest.messages.find(m => m.payload?.type === 'upload-policy');
   assert.equal(policy.payload.enabled, false);
   const id = randomUUID(); guest.send({ type: 'upload-start', uploadId: id, name: 'blocked.txt', size: 1 });

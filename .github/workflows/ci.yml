@@ -19,4 +19,5 @@ jobs:
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm run check:public
       - run: npm run notices:check
+      - run: npm run agent-plugin:check
       - run: npm run lite:test

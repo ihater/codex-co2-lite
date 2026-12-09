@@ -8,6 +8,7 @@ import path from 'node:path';
 import { randomBytes, randomUUID, createHash } from 'node:crypto';
 import { InviteRecovery } from '../lib/invite-recovery.mjs';
 import { clearRecoveryStore, openRecoveryStore } from '../lib/recovery-store.mjs';
+import { e2ee } from '../lib/e2ee.mjs';
 
 const DAY = 86400000, HOUR = 3600000;
 const origin = 'http://192.168.1.20:47870';
@@ -30,7 +31,7 @@ async function fixture(t) {
     title: 'Synthetic selected conversation', ownerName: 'Synthetic host', requireApproval: true,
     intranetOnly: true, inviteLifetime: '1d', inviteExpiresAt: now + DAY,
     expiresAt: now + HOUR, state: 'online', origin, ...overrides });
-  const request = source => ({ roomId: source.roomId, inviteToken: source.inviteToken,
+  const request = source => ({ sealKey: e2ee.recoveryKeyPair().pub, roomId: source.roomId, inviteToken: source.inviteToken,
     requestId: randomUUID(), receiptToken: secret(), visitorToken: secret(), name: 'Synthetic visitor' });
   return { root, directory, file, open, room, request, now: () => now, advance: value => { now += value; } };
 }
@@ -58,6 +59,37 @@ test('LAN restart restores a hash-only recovery entry with an unchanged recovery
   assert.equal(third.status(source, origin).status, 'unavailable');
 });
 
+test('a closing helper keeps answering from its final checkpoint until the relay stops', supported, async t => {
+  // F6: a guest told `paused` probes /recovery while the service is still shutting down.
+  const f = await fixture(t), broker = await f.open(), source = f.room();
+  assert.equal(broker.registerRoom(source), true);
+  const waiting = f.request(source);
+  assert.equal(broker.request(waiting, origin).status, 'unavailable', 'an online room is not recoverable yet');
+  broker.updateRoom(source.roomId, { state: 'revoked', endReason: 'paused' });
+  const pending = broker.request(waiting, origin);
+  assert.equal(pending.status, 'pending');
+  broker.close({ preserve: true });
+  const checkpoint = await fs.readFile(f.file, 'utf8');
+
+  const closing = broker.status(source, origin);
+  assert.equal(closing.status, 'recoverable', 'not unavailable: the page would discard the identity');
+  assert.equal(broker.watch(waiting, origin).status, 'pending');
+  // Nothing can change after the final checkpoint.
+  assert.equal(broker.request(f.request(source), origin).status, 'unavailable');
+  assert.equal(broker.beginApproval(waiting.requestId), null);
+  assert.equal(broker.reject(waiting.requestId), false);
+  assert.equal(broker.consumeGrant(source.roomId, hash(waiting.visitorToken)), null);
+  assert.equal(broker.hostRestartAuthorization(source.roomId, origin), null);
+  assert.throws(() => broker.markRestarted(source.roomId, f.now() + HOUR, source.inviteToken));
+  broker.checkpointMembers(source.roomId, 'scope', []);
+  assert.equal(await fs.readFile(f.file, 'utf8'), checkpoint);
+
+  // The restarted helper restores the same answer from disk.
+  const second = await f.open();
+  assert.equal(second.status(source, origin).status, closing.status);
+  assert.equal(second.watch(waiting, origin).status, 'pending');
+});
+
 test('automatic LAN rejoin binds both proofs to the stored room, origin, authorization and invitation deadlines', supported, async t => {
   const f = await fixture(t), first = await f.open(), source = f.room({ admissionScope: randomUUID() });
   const personal = secret(), proof = { ...source, sessionId: personal };
@@ -77,6 +109,35 @@ test('automatic LAN rejoin binds both proofs to the stored room, origin, authori
   assert.equal(second.status(proof, origin).status, 'recoverable');
   f.advance(DAY);
   assert.equal(second.getRestartAuthorization(proof, origin), null);
+});
+
+test('a provider-qualified LAN share restores only its original admitted visitor and session', supported, async t => {
+  const f = await fixture(t), first = await f.open();
+  const sessionId = randomUUID();
+  const source = f.room({ threadId: `claude-code:${sessionId}`, admissionScope: randomUUID() });
+  const other = f.room({ threadId: `test-provider:${sessionId}`, admissionScope: randomUUID() });
+  const visitor = secret(), removed = secret();
+  const member = personal => ({ hash: hash(personal), name: 'Synthetic visitor',
+    participantId: randomUUID(), expiresAt: f.now() + HOUR });
+  const admitted = member(visitor);
+  assert.equal(first.registerRoom(source), true);
+  assert.equal(first.registerRoom(other), true);
+  first.checkpointMembers(source.roomId, source.admissionScope, [admitted, member(removed)]);
+  first.revokeVisitor(source.threadId, hash(removed));
+  first.close({ preserve: true });
+
+  const data = await fs.readFile(f.file, 'utf8');
+  const snapshot = JSON.parse(data);
+  assert.deepEqual(snapshot.rooms.map(room => room.threadId), [source.threadId, other.threadId]);
+  assert.deepEqual(snapshot.rooms[0].members, [admitted]);
+  for (const proof of [source.inviteToken, visitor, removed]) assert.equal(data.includes(proof), false);
+  const reopened = await f.open();
+  const authorization = reopened.getRestartAuthorization({ ...source, sessionId: visitor }, origin);
+  assert.equal(authorization.threadId, source.threadId);
+  assert.equal(authorization.admissionScope, source.admissionScope);
+  assert.deepEqual(authorization.members, [admitted]);
+  assert.equal(reopened.getRestartAuthorization({ ...other, sessionId: visitor }, origin), null);
+  assert.equal(reopened.getRestartAuthorization({ ...source, sessionId: removed }, origin), null);
 });
 
 test('host startup restores only the latest eligible invitation per thread, including rooms with no visitors', supported, async t => {
@@ -152,14 +213,14 @@ test('approved URLs and unused or consumed admission grants never survive servic
   first.registerRoom(source); first.updateRoom(source.roomId, { state: 'revoked', endReason: 'interrupted' });
   const requests = [f.request(source), f.request(source)];
   const target = f.room(); first.registerRoom(target);
-  const inviteUrl = `${origin}/#room=${target.roomId}&invite=${target.inviteToken}&scope=synthetic-scope`;
+  const key = e2ee.newKey(), inviteUrl = `${origin}/#room=${target.roomId}&invite=${target.inviteToken}&scope=synthetic-scope&k=${key}`;
   for (const request of requests) {
     first.request(request, origin); first.beginApproval(request.requestId);
     assert.equal(first.approve(request.requestId, { ...target, inviteUrl }), true);
   }
   assert.ok(first.consumeGrant(target.roomId, hash(requests[0].visitorToken)));
   const snapshot = await fs.readFile(f.file, 'utf8');
-  for (const value of [source.inviteToken, target.inviteToken, inviteUrl, ...requests.flatMap(request => [request.receiptToken, request.visitorToken])]) {
+  for (const value of [source.inviteToken, target.inviteToken, inviteUrl, key, ...requests.flatMap(request => [request.receiptToken, request.visitorToken])]) {
     assert.equal(snapshot.includes(value), false);
   }
   assert.equal(snapshot.includes('targetRoomId'), false);
@@ -242,7 +303,8 @@ test('an incomplete checkpoint disables all recovery instead of falling back to 
 
 test('private store rejects unsafe permissions, symlinks and malformed or oversized data', supported, async t => {
   const f = await fixture(t);
-  await fs.writeFile(f.file, '{}', { mode: 0o644 });
+  await fs.writeFile(f.file, '{}', { mode: 0o600 });
+  await fs.chmod(f.file, 0o644);
   assert.throws(() => openRecoveryStore(f.file), /停止恢复授权/);
   await fs.chmod(f.file, 0o600);
   await assert.rejects(f.open(), /损坏|格式/);
@@ -313,7 +375,8 @@ test('disabled-start cleanup refuses symlinks and unsafe files without following
   assert.throws(() => clearRecoveryStore(f.file), /停止恢复授权/);
   assert.equal(await fs.readFile(other, 'utf8'), 'synthetic-preserved-content');
   await fs.unlink(f.file);
-  await fs.writeFile(f.file, '{}', { mode: 0o644 });
+  await fs.writeFile(f.file, '{}', { mode: 0o600 });
+  await fs.chmod(f.file, 0o644);
   assert.throws(() => clearRecoveryStore(f.file), /停止恢复授权/);
   assert.equal(fsSync.existsSync(f.file), true);
   await fs.chmod(f.file, 0o600);

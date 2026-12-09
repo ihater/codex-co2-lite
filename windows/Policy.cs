@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
@@ -8,6 +10,48 @@ namespace CodexCo2;
 internal static class Policy
 {
     public const string Repository = "https://github.com/SpaceCoder-Kafka/codex-co2";
+    public static string? ProjectLink(string? link) => link switch
+    {
+        "repository" => Repository,
+        "releases" => Repository + "/releases",
+        "issues" => Repository + "/issues/new?template=bug_report.yml",
+        _ => null,
+    };
+    public static string? UpdateAction(JsonElement body)
+    {
+        if (body.ValueKind != JsonValueKind.Object || !body.TryGetProperty("action", out var action)
+            || action.ValueKind != JsonValueKind.String) return null;
+        var value = action.GetString();
+        if (value == "openLink") return body.EnumerateObject().Count() == 2
+            && body.TryGetProperty("link", out var link) && link.ValueKind == JsonValueKind.String
+            && ProjectLink(link.GetString()) is not null ? value : null;
+        return body.EnumerateObject().Count() == 1 && value is "info" or "check" or "install" or "cancel" or "dismissStar" ? value : null;
+    }
+    public static bool DiagnosticsRequest(JsonElement body, out int requestId)
+    {
+        requestId = 0;
+        return body.ValueKind == JsonValueKind.Object && body.EnumerateObject().Count() == 2
+            && body.TryGetProperty("action", out var action) && action.ValueKind == JsonValueKind.String && action.GetString() == "collect"
+            && body.TryGetProperty("requestId", out var id) && id.ValueKind == JsonValueKind.Number && id.TryGetInt32(out requestId)
+            && requestId is >= 1 and <= 1_000_000_000;
+    }
+    public static bool DiagnosticsFile(string? name, string runtime, out string? file)
+    {
+        file = null;
+        if (name is null || !Regex.IsMatch(name, @"\ACodex-Co2-diagnostics-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}\.json\z")
+            || !Path.IsPathFullyQualified(runtime)) return false;
+        try
+        {
+            var directory = Path.GetFullPath(Path.Combine(runtime, "diagnostics", "exports"));
+            var candidate = Path.GetFullPath(Path.Combine(directory, name));
+            if (!string.Equals(Path.GetDirectoryName(candidate), directory, StringComparison.OrdinalIgnoreCase)
+                || !File.Exists(candidate) || (File.GetAttributes(candidate) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0) return false;
+            for (var current = new DirectoryInfo(directory); current is not null; current = current.Parent)
+                if (!current.Exists || (current.Attributes & FileAttributes.ReparsePoint) != 0) return false;
+            file = candidate; return true;
+        }
+        catch { return false; }
+    }
     public static bool ManagerUrl(string? raw, out Uri? value)
     {
         value = null;
@@ -20,6 +64,33 @@ internal static class Policy
         && Uri.TryCreate(candidate, UriKind.Absolute, out var url)
         && url.Scheme == origin.Scheme && url.Host == origin.Host && url.Port == origin.Port
         && url.UserInfo.Length == 0;
+    public static bool DesktopBridgeLink(string? raw, string runtime, out Uri? value)
+    {
+        value = null;
+        if (raw is null || raw.Length > 4096 || raw.Any(c => char.IsControl(c) || char.IsWhiteSpace(c))
+            || !Uri.TryCreate(raw, UriKind.Absolute, out var uri) || uri.Scheme != "codex"
+            || uri.UserInfo.Length != 0 || uri.Port != -1 || uri.Fragment.Length != 0) return false;
+        var target = Uri.UnescapeDataString(uri.AbsolutePath);
+        if (uri.Host == "threads" && uri.Query.Length == 0 && target.StartsWith("/wake/", StringComparison.Ordinal)
+            && Guid.TryParseExact(target[6..], "D", out _))
+        {
+            value = uri; return true;
+        }
+        if (uri.Host != "plugins" || uri.Query.Contains('&')) return false;
+        if (target == "/co2-desktop-bridge" && uri.Query.StartsWith("?marketplacePath=", StringComparison.Ordinal))
+        {
+            var expected = Path.Combine(runtime, "desktop-app-plugin", ".agents", "plugins", "marketplace.json");
+            var supplied = Uri.UnescapeDataString(uri.Query[17..].Replace('+', ' '));
+            if (!string.Equals(expected, supplied, StringComparison.OrdinalIgnoreCase)) return false;
+            value = uri; return true;
+        }
+        var runtimeId = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(runtime)))[..12].ToLowerInvariant();
+        if (target != $"/co2-desktop-bridge@codex-co2-local-{runtimeId}/app/start_bridge"
+            || !uri.Query.StartsWith("?path=", StringComparison.Ordinal)) return false;
+        var noncePath = Uri.UnescapeDataString(uri.Query[6..]);
+        if (!noncePath.StartsWith("/?nonce=", StringComparison.Ordinal) || !Guid.TryParseExact(noncePath[8..], "D", out _)) return false;
+        value = uri; return true;
+    }
     public static bool PrivateIPv4(string host)
     {
         var parts = host.Split('.');
@@ -59,18 +130,23 @@ internal static class Policy
         foreach (var field in url.Fragment.TrimStart('#').Split('&'))
         {
             var pair = field.Split('=', 2);
-            if (pair.Length != 2 || pair[0] is not ("room" or "invite" or "scope")
+            if (pair.Length != 2 || pair[0] is not ("room" or "invite" or "scope" or "k")
                 || !fields.TryAdd(pair[0], pair[1])) return false;
         }
-        if (!fields.TryGetValue("room", out var room) || !Regex.IsMatch(room, "^[A-Za-z0-9_-]{8,128}$")
-            || !fields.TryGetValue("invite", out var token) || !Regex.IsMatch(token, "^[A-Za-z0-9_-]{43}$")) return false;
+        return fields.TryGetValue("room", out var room) && Regex.IsMatch(room, "^[A-Za-z0-9_-]{8,128}$")
+            && fields.TryGetValue("invite", out var invite) && Token(invite)
+            && fields.TryGetValue("k", out var key) && Token(key)
+            && (!fields.TryGetValue("scope", out var scope) || Regex.IsMatch(scope, "^[A-Za-z0-9_-]{1,128}$"));
+    }
+    private static bool Token(string token)
+    {
+        if (!Regex.IsMatch(token, "^[A-Za-z0-9_-]{43}$")) return false;
         try
         {
             var bytes = Convert.FromBase64String(token.Replace('-', '+').Replace('_', '/') + "=");
-            if (bytes.Length != 32 || Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_') != token) return false;
+            return bytes.Length == 32 && Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_') == token;
         }
         catch { return false; }
-        return !fields.TryGetValue("scope", out var scope) || Regex.IsMatch(scope, "^[A-Za-z0-9_-]{1,128}$");
     }
     public static bool CopyRequest(JsonElement value, out string id, out string url)
     {

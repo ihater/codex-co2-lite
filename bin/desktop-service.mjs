@@ -5,9 +5,12 @@ import { parseArgs, promisify } from 'node:util';
 import { execFile } from 'node:child_process';
 import { AppControl } from '../lib/app-control.mjs';
 import { SharingService } from '../lib/sharing-service.mjs';
+import { ensureClaudeCodePlugin } from '../lib/claude-plugin-install.mjs';
+import { ensureCodexAgentPlugin } from '../lib/desktop-app-launcher.mjs';
 import { RpcClient } from '../lib/rpc.mjs';
 import { processIdentity, binaryVersion } from '../lib/runtime.mjs';
 import { BackgroundService, connectBackground } from '../lib/background-service.mjs';
+import { startTunnel } from '../lib/tunnel.mjs';
 
 const { values } = parseArgs({ options: {
   'runtime-dir': { type: 'string' }, 'resource-root': { type: 'string' }, cli: { type: 'string' }, cloudflared: { type: 'string' }, 'desktop-app': { type: 'string' },
@@ -47,23 +50,61 @@ if (values['parent-ready']) {
     process.stdin.on('data', data); process.stdin.once('end', ended); process.stdin.once('error', failed);
   });
 }
-if (!binaryVersion(values.cloudflared).startsWith('cloudflared version 2026.10.1 ')) throw new Error('Expected bundled cloudflared 2026.10.1');
+const cloudflaredVersion = 'cloudflared version 2026.10.1 ';
+const run = promisify(execFile);
+const windows = process.platform === 'win32';
+if (!windows && !binaryVersion(values.cloudflared).startsWith(cloudflaredVersion)) throw new Error('Expected bundled cloudflared 2026.10.1');
+let windowsTunnelCheck;
+function checkWindowsTunnel(signal) {
+  // The version check is local and can overlap with Desktop selection. Keep
+  // tunnel registration lazy and allow a fresh check if the first one failed.
+  return windowsTunnelCheck ??= run(values.cloudflared, ['--version'], {
+    windowsHide: true, timeout: 30000, maxBuffer: 16384, signal,
+  }).then(({ stdout }) => {
+    if (!stdout.startsWith(cloudflaredVersion)) throw new Error('内置公网隧道组件版本不匹配，请重新安装完整应用包。');
+  }, () => { throw new Error('无法启动内置公网隧道组件，请检查安装后重试。'); }).catch(error => {
+    windowsTunnelCheck = null;
+    throw error;
+  });
+}
+const checkedWindowsTunnel = async (url, options) => {
+  options.signal?.throwIfAborted();
+  await checkWindowsTunnel(options.signal);
+  return startTunnel(url, options);
+};
 const appPath = values['desktop-app'] ?? '/Applications/ChatGPT.app';
 let service, control;
 const makeService = ({ persistentLan = false } = {}) => new SharingService({ mode: 'host', resourceRoot: values['resource-root'], runtimeDir: values['runtime-dir'],
+  ...(process.env.CO2_DIAGNOSTICS_VERSION ? { diagnosticsAppInfo: { version: process.env.CO2_DIAGNOSTICS_VERSION,
+    build: process.env.CO2_DIAGNOSTICS_BUILD, channel: process.env.CO2_DIAGNOSTICS_CHANNEL } } : {}),
   cliPath: values.cli, cloudflaredPath: values.cloudflared, lazyPublic: true, appPath, attach: values.attach,
+  // Host plugins (co2-host/1) connect on every platform.
+  ...(values.attach ? { hostPlugins: true } : {}),
   ...(values.daemon ? { deferDesktop: true, recoverStaleLease: true, persistentLan } : {}),
-  ...(process.platform === 'win32' ? { openThread: async threadId => {
-    // Native navigation belongs to the main manager process, outside the
-    // helper's kill-on-close job. Never launch the official Desktop here.
-    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(threadId)) throw new Error('Invalid Desktop conversation ID');
-    service.emit('resource', { kind: 'desktop-thread', threadId });
-  } } : {}),
-  intranetOnly: values['intranet-only'], lanAddress: values['lan-address'] });
+  ...(windows ? {
+    deferDesktop: true,
+    recoverStaleLease: true,
+    // A fresh Quick Tunnel name can briefly return NXDOMAIN. On Windows
+    // the resolver can retain that first negative response for over a minute.
+    quickTunnelDnsGraceMs: 4000,
+    // Native navigation belongs to the main manager, outside the helper's kill-on-close job.
+    openDesktopUrl: async uri => { service.emit('resource', { kind: 'desktop-link', uri }); },
+    openThread: async threadId => {
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(threadId)) throw new Error('Invalid Desktop conversation ID');
+      service.emit('resource', { kind: 'desktop-thread', threadId });
+    },
+  } : {}),
+  intranetOnly: values['intranet-only'], lanAddress: values['lan-address'] }, {
+    ...(values.attach ? { ensureClaudeCodePlugin, ensureCodexAgentPlugin } : {}),
+    ...(windows ? { startTunnel: checkedWindowsTunnel } : {}),
+  });
 let loginRpc;
 const safeError = message => Object.assign(new Error(message), { safeMessage: message });
-const run = promisify(execFile);
 const command = async (service, type) => {
+    if (type === 'collect-diagnostics') {
+      const { fileName, eventCount } = await service.collectDiagnostics();
+      return { fileName, eventCount };
+    }
     if (type === 'check-network') {
       if (service.getNetwork().intranetOnly) await service.checkConnection(); else await service.monitor?.check();
       return { ok: true };
@@ -122,7 +163,11 @@ if (values.daemon) {
 } else {
 service = makeService();
 control = new AppControl({ input: process.stdin, output: process.stdout,
-  start: () => service.start(),
+  start: async () => {
+    const started = await service.start();
+    if (windows && !service.getNetwork().intranetOnly) void checkWindowsTunnel(service.abort.signal).catch(() => {});
+    return started;
+  },
   close: async () => { loginRpc?.close(); await service.close(); },
   command: type => command(service, type),
 });

@@ -1,5 +1,12 @@
 # Changelog
 
+## Co2 Lite 0.2.0
+
+- Sync the audited upstream base to Codex Co² `v0.7.0` and retain Lite's permanent, approval-free sharing model.
+- Let the official Codex/Claude Code Co² Agent plugin join a Lite permanent link, read snapshots, submit messages, wait for replies, and download shared images or files.
+- Persist an Agent encryption key for every share and migrate existing v1 state without changing browser tokens or invalidating existing browser links.
+- Rotate and revoke browser and Agent credentials together while preserving restart recovery and the established H5 visual baseline.
+
 ## Co2 Lite 0.1.0
 
 - Add approval-free permanent LAN sharing with stable links, atomic state, and persisted snapshots.

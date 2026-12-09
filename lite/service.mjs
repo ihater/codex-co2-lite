@@ -4,11 +4,13 @@ import path from 'node:path';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { WebSocketServer, WebSocket } from 'ws';
 import { attachDesktopCompatible } from '../lib/desktop-connect.mjs';
+import { ensureCodexAgentPlugin } from '../lib/desktop-app-launcher.mjs';
 import { createThreadCatalog } from '../lib/thread-catalog.mjs';
 import { ScopedThread } from '../lib/scoped-thread.mjs';
 import { GuestUploads, UPLOAD_CHUNK_BYTES } from '../lib/guest-uploads.mjs';
 import { createShare, newToken } from './state-store.mjs';
 import { allowedHost, clientAddress, isLanClient, isLoopback, lanAddresses } from './network.mjs';
+import { LiteAgentHub } from './agent-hub.mjs';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const MIME = new Map([['.html', 'text/html; charset=utf-8'], ['.js', 'text/javascript; charset=utf-8'], ['.css', 'text/css; charset=utf-8']]);
@@ -53,20 +55,30 @@ async function jsonBody(req, limit = 1024 * 1024) {
 
 function publicShare(share, state, status, snapshot) {
   const base = `http://${state.hostname}:${state.port}/s/${share.id}`;
+  const fragment = new URLSearchParams({ token: share.token, room: share.id, invite: share.token, scope: share.id, k: share.e2eeKey });
   return {
     id: share.id, threadId: share.threadId, title: snapshot?.title || share.title, viewerName: share.viewerName,
-    createdAt: share.createdAt, status, url: `${base}#token=${share.token}`,
-    fallbackUrls: lanAddresses().map(address => `http://${address}:${state.port}/s/${share.id}#token=${share.token}`),
+    createdAt: share.createdAt, status, url: `${base}#${fragment}`,
+    fallbackUrls: lanAddresses().map(address => `http://${address}:${state.port}/s/${share.id}#${fragment}`),
   };
 }
 
 export class LiteService {
-  constructor({ root, runtimeDir, store, hostname, port, catalog = createThreadCatalog(), attach = attachDesktopCompatible } = {}) {
+  constructor({ root, runtimeDir, store, hostname, port, catalog = createThreadCatalog(), attach = attachDesktopCompatible,
+    ensureAgentPlugin = ensureCodexAgentPlugin } = {}) {
     if (![root, runtimeDir].every(path.isAbsolute) || !store) throw new TypeError('LiteService requires absolute project paths and a state store');
-    Object.assign(this, { root, runtimeDir, store, hostname, port, catalog, attach });
+    Object.assign(this, { root, runtimeDir, store, hostname, port, catalog, attach, ensureAgentPlugin });
     this.webRoot = path.join(root, 'lite', 'web');
     this.runtimes = new Map();
     this.clients = new Map();
+    this.agentPlugin = { status: 'checking', message: '正在检查 Codex Co² Agent 插件' };
+    this.agentHub = new LiteAgentHub({
+      getShare: id => this.getShare(id),
+      getSnapshot: async id => this.snapshotFor(id) ?? await this.store.readSnapshot(id),
+      getStatus: id => this.statusFor(id),
+      submit: options => this.agentMessage(options),
+      fetchAttachment: options => this.agentAttachment(options),
+    });
     this.persistTails = new Map();
     this.desktop = { phase: 'starting', message: '正在连接 Codex Desktop' };
     this.closed = false;
@@ -84,7 +96,21 @@ export class LiteService {
       this.server.listen(this.port, '0.0.0.0', () => { this.server.off('error', reject); resolve(); });
     });
     this.connectDesktop();
+    void this.prepareAgentPlugin();
     return this.info();
+  }
+
+  async prepareAgentPlugin() {
+    try {
+      const result = await this.ensureAgentPlugin({ runtimeDir: this.runtimeDir, resourceRoot: this.root });
+      const status = result?.status ?? 'unavailable';
+      this.agentPlugin = { status, message: status === 'ready' ? 'Codex Co² Agent 插件已就绪'
+        : status === 'external' ? '已使用其他 Co² 安装的 Agent 插件'
+        : status === 'disabled' ? 'Codex Co² Agent 插件已停用，请在 Codex 插件管理中启用'
+        : 'Codex Co² Agent 插件暂不可用' };
+    } catch (error) {
+      this.agentPlugin = { status: 'failed', message: error.safeMessage || error.message || 'Agent 插件检查失败' };
+    }
   }
 
   info() {
@@ -161,7 +187,7 @@ export class LiteService {
     if (req.method === 'GET' && url.pathname === '/api/state') {
       const state = this.store.snapshot();
       return sendJson(res, 200, { desktop: this.desktop, hostname: state.hostname, port: state.port,
-        addresses: lanAddresses(), uploadChunkBytes: UPLOAD_CHUNK_BYTES,
+        agentPlugin: this.agentPlugin, addresses: lanAddresses(), uploadChunkBytes: UPLOAD_CHUNK_BYTES,
         shares: state.shares.map(share => publicShare(share, state, this.statusFor(share.id), this.snapshotFor(share.id))) });
     }
     if (req.method === 'GET' && url.pathname === '/api/threads') {
@@ -187,10 +213,11 @@ export class LiteService {
       let changed;
       await this.store.update(state => {
         changed = state.shares.find(share => share.id === rotate[1]);
-        if (changed) changed.token = newToken();
+        if (changed) { changed.token = newToken(); changed.e2eeKey = newToken(); }
       });
       if (!changed) return sendJson(res, 404, { error: '共享不存在' });
       for (const socket of this.clients.get(changed.id) ?? []) socket.close(4003, 'link rotated');
+      this.agentHub.closeShare(changed.id, 'revoked');
       return sendJson(res, 200, publicShare(this.getShare(changed.id), this.store.state, this.statusFor(changed.id), this.snapshotFor(changed.id)));
     }
     const remove = /^\/api\/shares\/([0-9a-f-]{36})$/i.exec(url.pathname);
@@ -201,6 +228,7 @@ export class LiteService {
       await this.stopRuntime(share.id);
       await this.store.removeSnapshot(share.id);
       for (const socket of this.clients.get(share.id) ?? []) socket.close(4004, 'sharing stopped');
+      this.agentHub.closeShare(share.id, 'revoked');
       this.clients.delete(share.id);
       return sendJson(res, 200, { ok: true });
     }
@@ -230,6 +258,10 @@ export class LiteService {
   upgrade(req, socket, head) {
     try {
       const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+      if (url.pathname === '/guest') {
+        if (!allowedHost(req, { hostname: this.hostname, port: this.port }) || !isLanClient(req)) return socket.destroy();
+        this.wss.handleUpgrade(req, socket, head, ws => this.agentHub.accept(ws)); return;
+      }
       const match = /^\/ws\/([0-9a-f-]{36})$/i.exec(url.pathname);
       if (!match || !allowedHost(req, { hostname: this.hostname, port: this.port }) || !isLanClient(req) || !this.getShare(match[1])) return socket.destroy();
       this.wss.handleUpgrade(req, socket, head, ws => this.guestSocket(ws, match[1]));
@@ -291,8 +323,25 @@ export class LiteService {
     } finally { runtime.uploads.release(attachments); }
   }
 
+  async agentMessage({ share, text, requestId, author, canDispatch }) {
+    const runtime = this.runtimes.get(share.id);
+    if (!runtime || runtime.snapshot?.status === 'offline') throw new Error('分享者暂时离线，请稍后重试');
+    return await runtime.thread.submitApproved(text, requestId, {
+      author, authorRole: 'agent', attachments: [],
+      canDispatch: () => this.runtimes.get(share.id) === runtime && canDispatch(),
+    });
+  }
+
+  async agentAttachment({ share, type, id }) {
+    const runtime = this.runtimes.get(share.id);
+    if (!runtime?.thread || runtime.snapshot?.status === 'offline') throw new Error('分享者暂时离线');
+    return type === 'image' ? await runtime.thread.readImage(id)
+      : await runtime.thread.readFile(id, { representation: 'original' });
+  }
+
   broadcast(shareId, message) {
     for (const socket of this.clients.get(shareId) ?? []) safeSend(socket, message);
+    if (message?.type === 'snapshot') this.agentHub.broadcastSnapshot(shareId, message.snapshot);
   }
 
   connectDesktop(force = false) {
@@ -391,6 +440,7 @@ export class LiteService {
     clearTimeout(this.reconnectTimer);
     this.closing = (async () => {
       for (const sockets of this.clients.values()) for (const socket of sockets) socket.close(1001, 'service stopped');
+      this.agentHub.close();
       for (const id of [...this.runtimes.keys()]) await this.stopRuntime(id);
       await Promise.allSettled([...this.persistTails.values()]);
       await this.attachment?.close?.();

@@ -9,18 +9,19 @@ export function newToken() {
   return randomBytes(32).toString('base64url');
 }
 
-function validShare(value) {
+function validShare(value, version) {
   return value && UUID.test(value.id) && UUID.test(value.threadId) && TOKEN.test(value.token)
+    && (version === 1 ? value.e2eeKey === undefined : TOKEN.test(value.e2eeKey))
     && typeof value.title === 'string' && value.title.length <= 512
     && typeof value.viewerName === 'string' && value.viewerName.length <= 80
     && Number.isSafeInteger(value.createdAt) && value.createdAt > 0;
 }
 
 function validState(value) {
-  return value && value.version === 1 && TOKEN.test(value.ownerToken)
+  return value && [1, 2].includes(value.version) && TOKEN.test(value.ownerToken)
     && Number.isInteger(value.port) && value.port >= 1024 && value.port <= 65535
     && typeof value.hostname === 'string' && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.local$/i.test(value.hostname)
-    && Array.isArray(value.shares) && value.shares.every(validShare)
+    && Array.isArray(value.shares) && value.shares.every(share => validShare(share, value.version))
     && new Set(value.shares.map(share => share.id)).size === value.shares.length
     && new Set(value.shares.map(share => share.threadId)).size === value.shares.length;
 }
@@ -44,11 +45,15 @@ export class StateStore {
     try { state = JSON.parse(await fs.readFile(this.file, 'utf8')); }
     catch (error) {
       if (error.code !== 'ENOENT') throw new Error('Co2 Lite 状态文件无法读取或已损坏', { cause: error });
-      state = { version: 1, ownerToken: newToken(), port: this.defaults.port,
+      state = { version: 2, ownerToken: newToken(), port: this.defaults.port,
         hostname: this.defaults.hostname, shares: [] };
       await this.write(state);
     }
     if (!validState(state)) throw new Error('Co2 Lite 状态文件格式不兼容');
+    if (state.version === 1) {
+      state = { ...state, version: 2, shares: state.shares.map(share => ({ ...share, e2eeKey: newToken() })) };
+      await this.write(state);
+    }
     this.state = state;
     return this.snapshot();
   }
@@ -104,6 +109,6 @@ export class StateStore {
 }
 
 export function createShare({ threadId, title, viewerName }) {
-  return { id: randomUUID(), threadId, token: newToken(), title: String(title || '共享会话').slice(0, 512),
+  return { id: randomUUID(), threadId, token: newToken(), e2eeKey: newToken(), title: String(title || '共享会话').slice(0, 512),
     viewerName: String(viewerName || '协作者').slice(0, 80), createdAt: Date.now() };
 }

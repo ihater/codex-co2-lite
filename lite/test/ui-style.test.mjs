@@ -2,18 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { requestId } from '../web/request-id.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
-test('guest H5 keeps the official Co2 stylesheet unchanged', async () => {
-  const [official, lite] = await Promise.all([
-    fs.readFile(path.join(root, 'public', 'style.css')),
-    fs.readFile(path.join(root, 'lite', 'web', 'co2-style.css')),
-  ]);
-
-  assert.deepEqual(lite, official);
+test('guest H5 keeps the approved Co2 visual baseline unchanged', async () => {
+  const lite = await fs.readFile(path.join(root, 'lite', 'web', 'co2-style.css'));
+  assert.equal(createHash('sha256').update(lite).digest('hex'), 'eb0ad049bc744a83604b4fdc2a4ac2de045b73712e482e3d8ab6810051bd2a67');
 });
 
 test('guest H5 keeps the official conversation and composer structure', async () => {

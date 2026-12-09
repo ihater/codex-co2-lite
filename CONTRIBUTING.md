@@ -8,16 +8,16 @@ Use the Node.js version in `.node-version`. From the repository root, run the fo
 
 ```sh
 npm ci --ignore-scripts
-npm run lite:test
+npm test
 npm run check:public
 npm run notices:check
 npm run test:licenses
 ```
 
-Changes to the retained upstream transport or Desktop integration should also run the full synthetic suite:
+For transport or lifecycle changes, also run the isolated integration tests. Set `CODEX_COOP_CLI` to the absolute path of the native Codex CLI **0.163.0** executable. This version pin applies only to tests. The runner uses temporary homes, synthetic credentials and a local model fixture, and fails if any integration is skipped.
 
 ```sh
-npm test
+CODEX_COOP_CLI=/absolute/path/to/codex-0.163.0 npm run test:integration:required
 ```
 
 After changing dependencies, regenerate the notices with `npm run notices:write`, review the changes and rerun `npm run notices:check`.

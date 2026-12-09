@@ -11,6 +11,7 @@ import { startRelay } from '../lib/relay.mjs';
 import { openShareHistory } from '../lib/share-history.mjs';
 import { GuestPermissions } from '../lib/guest-permissions.mjs';
 import { openMessageAuthorHistory } from '../lib/message-author-history.mjs';
+import { sealedGuest, sealIncoming } from './helpers/e2ee-peers.mjs';
 
 const until = async predicate => {
   for (let i = 0; i < 300; i++) { if (predicate()) return; await delay(10); }
@@ -113,7 +114,9 @@ test('replacement invitations and owner restart recover authors through admitted
   }
   const history = await openShareHistory(path.join(dir, 'history.json'));
   const authorHistory = await openMessageAuthorHistory(file);
-  const options = { relayUrl: relay.url, registrationSecret, history, authorHistory, rpcFactory: async () => new AuthorRpc(),
+  // Rooms see only a host session; keep the RPCs they open to inject Desktop events.
+  const rpcs = [];
+  const options = { relayUrl: relay.url, registrationSecret, history, authorHistory, rpcFactory: async () => { const rpc = new AuthorRpc(); rpcs.push(rpc); return rpc; },
     listThreads: async () => [{ id: 'one' }], ownerDir: new URL('../owner', import.meta.url).pathname };
   const owner = await startOwner(options); t.after(() => owner.close());
   const local = await manager(t, owner);
@@ -122,15 +125,18 @@ test('replacement invitations and owner restart recover authors through admitted
   const first = [...owner.rooms.values()][0], oldInvite = first.view().inviteUrl;
   const ownerInput = raw('owner-user', 'Observed Desktop input');
   native.turns.push({ id: 'live', status: 'inProgress', items: [ownerInput] });
-  first.rpc.emit('notification', { method: 'turn/started', params: { threadId: 'one', turn: { id: 'live' } } });
-  first.rpc.emit('notification', { method: 'item/started', params: { threadId: 'one', turnId: 'live', item: ownerInput } });
+  rpcs.at(-1).emit('notification', { method: 'turn/started', params: { threadId: 'one', turn: { id: 'live' } } });
+  rpcs.at(-1).emit('notification', { method: 'item/started', params: { threadId: 'one', turnId: 'live', item: ownerInput } });
   first.guests.set('guest', { id: 'guest', participantId: 'participant', name: '小林', status: 'admitted' });
+  sealIncoming(first);
   first.receive({ type: 'guest-message', guestId: 'guest', payload: { type: 'proposal', requestId: randomUUID(), text: 'Observed guest input' } });
   await until(() => [...first.proposals.values()].some(p => p.status === 'accepted'));
   const assertAuthors = snapshot => {
     const names = Object.fromEntries(snapshot.items.map(i => [i.id, i.author?.name]));
     assert.deepEqual(names, { 'old-user': '历史消息 · 作者未知', 'owner-user': '阿明', 'guest-user': '小林' });
   };
+  // The room reads the session through its host provider; wait for that refresh.
+  await until(() => first.thread.snapshot.items.length === 3);
   assertAuthors(first.thread.snapshot);
   owner.pauseAll(); local.send({ type: 'reshare', threadId: 'one' });
   await until(() => local.messages.filter(m => m.type === 'share-result').length === 2);
@@ -146,6 +152,7 @@ test('replacement invitations and owner restart recover authors through admitted
   second.send({ type: 'reshare', threadId: 'one' }); await until(() => second.messages.some(m => m.type === 'share-result'));
   const fresh = [...restarted.rooms.values()][0]; assertAuthors(fresh.thread.snapshot);
   const guest = new WebSocket(relay.url.replace('http:', 'ws:') + '/guest', { origin: relay.url }), messages = [];
+  sealedGuest(guest, { key: fresh.e2eeKey });
   guest.on('message', bytes => messages.push(JSON.parse(bytes))); t.after(() => guest.terminate()); await once(guest, 'open');
   guest.send(JSON.stringify({ type: 'join', roomId: fresh.roomId, inviteToken: fresh.inviteToken, name: '小林', sessionId: secret() }));
   await until(() => messages.some(m => m.type === 'pending'));
@@ -174,6 +181,7 @@ test('personal credential resumes admission across reconnect and replaced invita
   }
   async function join(room, token) {
     const ws = new WebSocket(relay.url.replace('http:', 'ws:') + '/guest', { origin: relay.url }), messages = [];
+    sealedGuest(ws, { key: room.e2eeKey });
     ws.on('message', bytes => messages.push(JSON.parse(bytes))); t.after(() => ws.terminate());
     await once(ws, 'open');
     ws.send(JSON.stringify({ type: 'join', roomId: room.roomId, inviteToken: room.inviteToken, name: 'Same display name', sessionId: token }));

@@ -9,10 +9,11 @@ import { setTimeout as delay } from 'node:timers/promises';
 import WebSocket from 'ws';
 import { nativeFileParts, fileInputParts, fileRefs, assistantFileRefs, fileKind, readFilePreview, MAX_TEXT_BYTES, MAX_VIDEO_BYTES } from '../lib/thread-files.mjs';
 import { projectDesktopThread } from '../lib/desktop-ipc.mjs';
-import { imageMessageText } from '../lib/thread-images.mjs';
+import { assistantImageRefs, imageMessageText, readImage, structuredImageIndices } from '../lib/thread-images.mjs';
 import { ScopedThread } from '../lib/scoped-thread.mjs';
 import { startRelay } from '../lib/relay.mjs';
 import { SharedRoom, secret } from '../lib/host.mjs';
+import { sealedGuest } from './helpers/e2ee-peers.mjs';
 
 const mp4 = Buffer.from([0, 0, 0, 24, ...Buffer.from('ftypisom'), 0, 0, 0, 0, ...Buffer.from('isommp42')]);
 async function fixture(t) {
@@ -22,6 +23,38 @@ async function fixture(t) {
   return { dir, put, ref };
 }
 const until = async fn => { for (let i = 0; i < 300; i++) { if (fn()) return; await delay(10); } throw Error('File scenario timed out'); };
+
+test('Windows Desktop long-path file attachments preserve preview and original download', { skip: process.platform !== 'win32' }, async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'co2-windows-files-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'sample.csv'), bytes = Buffer.from('id,label\r\n1,sample\r\n');
+  await fs.writeFile(file, bytes);
+  const aliases = [file.replaceAll('\\', '/'), path.toNamespacedPath(file)].map(fsPath => ({ fsPath }));
+  const parts = nativeFileParts(aliases);
+  assert.deepEqual(parts, [{ type: 'localFile', path: file }]);
+  const [ref] = fileRefs('message', nativeFileParts([aliases[1]]), 'test-key');
+  assert.deepEqual((await readFilePreview(ref)).bytes, bytes);
+  assert.deepEqual((await readFilePreview(ref, { representation: 'original' })).bytes, bytes);
+  const rejected = ['\\\\?\\UNC\\example\\share\\sample.csv', '\\\\?\\C:\\Temp\\NUL.csv', file + ':stream.csv'];
+  assert.deepEqual(nativeFileParts(rejected.map(fsPath => ({ fsPath }))), []);
+});
+
+test('Windows assistant links and structured images support native Markdown backslashes', { skip: process.platform !== 'win32' }, async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'co2-windows-markdown-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'data table.csv'), bytes = Buffer.from('id,label\r\n1,sample\r\n');
+  const photo = path.join(dir, 'small photo.png');
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLttAAAAABJRU5ErkJggg==', 'base64');
+  await Promise.all([fs.writeFile(file, bytes), fs.writeFile(photo, png)]);
+  const [ref] = assistantFileRefs('reply', '[Table](<' + file + '>)', 'test-key');
+  assert.deepEqual((await readFilePreview(ref, { representation: 'original' })).bytes, bytes);
+  const imageMarkdown = '![Picture](<' + photo + '>)';
+  const images = assistantImageRefs('reply', imageMarkdown + '\n\n[Original](<' + photo + '>)', 'test-key');
+  assert.equal(images.length, 2);
+  for (const image of images) assert.deepEqual((await readImage(image)).bytes, png);
+  assert.deepEqual(structuredImageIndices(imageMarkdown, [{ type: 'localImage', path: photo }]), [0]);
+  assert.deepEqual(structuredImageIndices(imageMarkdown, []), []);
+});
 
 test('text previews normalize UTF-8 and BOM UTF-16, preserve empty files and treat markup as plain text', async t => {
   const { put, ref } = await fixture(t), text = '# 合成\n<script>not executed</script>\n{"ok":true}\n';
@@ -303,11 +336,15 @@ test('real relay sends scoped previews, unknown attachments and original Office 
   const registrationSecret = secret(), relay = await startRelay({ registrationSecret }); t.after(() => relay.close());
   const rpc = new Rpc(file), room = await new SharedRoom({ relayUrl: relay.url, registrationSecret, threadId: 'selected', rpcFactory: async () => rpc }).start();
   t.after(() => room.close());
+  // The Desktop announces a change; its provider re-reads and notifies Co².
+  const desktopChanged = () => rpc.emit('notification', { method: 'thread/status/changed', params: { threadId: 'selected' } });
   const socket = async () => {
     const ws = new WebSocket(relay.url.replace('http:', 'ws:') + '/guest', { origin: relay.url }), messages = [];
+    const peer = sealedGuest(ws, { key: room.e2eeKey });
     ws.on('message', b => messages.push(JSON.parse(b))); t.after(() => ws.terminate()); await once(ws, 'open');
     ws.send(JSON.stringify({ type: 'join', roomId: room.roomId, inviteToken: room.inviteToken, name: 'Synthetic guest' }));
-    await until(() => messages.some(m => m.type === 'pending')); return { ws, messages };
+    await until(() => peer.session && room.guests.has(messages.find(m => m.type === 'pending')?.guestId));
+    return { ws, messages };
   };
   const pending = await socket(); pending.ws.send(JSON.stringify({ type: 'file-request', fileId: 'a'.repeat(64) }));
   await until(() => pending.messages.some(m => m.type === 'not-admitted'));
@@ -325,7 +362,7 @@ test('real relay sends scoped previews, unknown attachments and original Office 
     ['heap.hprof', Buffer.from([0, 255, 0, 128])],
   ]) {
     rpc.thread = new Rpc(await put(name, bytes)).thread;
-    await room.thread.refresh();
+    desktopChanged();
     await until(() => messages.some(m => m.payload?.type === 'snapshot' && m.payload.items[0].files?.[0]?.name === name));
     const originalId = messages.findLast(m => m.payload?.type === 'snapshot').payload.items[0].files[0].id;
     ws.send(JSON.stringify({ type: 'file-request', fileId: originalId, representation: 'original' }));
@@ -338,7 +375,7 @@ test('real relay sends scoped previews, unknown attachments and original Office 
   const docBytes = Buffer.concat([Buffer.from('{\\rtf1 Synthetic original Office document}'), Buffer.alloc(70000)]);
   const docPath = await put('converted.doc', docBytes);
   rpc.thread.turns = [{ id: 'turn', status: 'completed', items: [{ id: 'reply', type: 'agentMessage', text: `下载 [Word 文档](${docPath})` }] }];
-  await room.thread.refresh();
+  desktopChanged();
   await until(() => messages.some(m => m.payload?.type === 'snapshot' && m.payload.items[0].files?.[0]?.name === 'converted.doc'));
   const docRef = messages.findLast(m => m.payload?.type === 'snapshot').payload.items[0].files[0];
   assert.equal(docRef.label, 'Word 文档');

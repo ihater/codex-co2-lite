@@ -8,10 +8,12 @@ import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import WebSocket from 'ws';
 import { imageInputParts, imageRefs, assistantImageRefs, structuredImageIndices, readImage, imageMessageText, MAX_IMAGE_BYTES } from '../lib/thread-images.mjs';
+import { localAttachmentPath, protectedAttachmentPath, sameAttachmentPath } from '../lib/attachment-paths.mjs';
 import { ScopedThread } from '../lib/scoped-thread.mjs';
 import { projectDesktopThread } from '../lib/desktop-ipc.mjs';
 import { SharedRoom, secret } from '../lib/host.mjs';
 import { startRelay } from '../lib/relay.mjs';
+import { sealedGuest } from './helpers/e2ee-peers.mjs';
 
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLttAAAAABJRU5ErkJggg==', 'base64');
 const imageEntry = file => `## ${path.basename(file)}:\n${file}\nImage attachment: true`;
@@ -56,6 +58,41 @@ test('observed Desktop wrapper places path on the filename heading line, includi
   const mismatch = envelope([inlineEntry('/different/clipboard.png')], '问题正文');
   assert.equal(imageMessageText({ role: 'user', text: mismatch, images }), mismatch);
 });
+
+test('Windows attachment path aliases match only ordinary local drive paths', () => {
+  const source = '\\\\?\\C:\\synthetic\\Temp\\photo.jpg';
+  const ordinary = 'C:\\synthetic\\Temp\\photo.jpg';
+  assert.equal(localAttachmentPath(source, 'win32'), ordinary);
+  assert.equal(localAttachmentPath('C:/synthetic/Temp/photo.jpg', 'win32'), ordinary);
+  assert.equal(sameAttachmentPath(source, 'c:/synthetic/Temp/photo.jpg', 'win32'), true);
+  assert.equal(sameAttachmentPath(source, 'C:/synthetic/Other/photo.jpg', 'win32'), false);
+  for (const file of ['\\\\?\\UNC\\server\\share\\photo.jpg', '\\\\server\\share\\photo.jpg',
+    '\\\\.\\C:\\picture.jpg', '\\\\?\\GLOBALROOT\\Device\\photo.jpg', 'C:photo.jpg',
+    'C:\\Temp\\photo.jpg:stream.png', 'C:\\Temp\\NUL.jpg', 'C:\\Temp\\COM¹.png', 'C:\\Temp\\NUL .png', 'C:\\Temp.\\photo.jpg',
+    '\\\\?\\C:\\Temp\\..\\photo.jpg']) {
+    assert.equal(localAttachmentPath(file, 'win32'), null, file);
+  }
+  const protectedFile = localAttachmentPath('\\\\?\\C:\\synthetic\\.codex\\photo.jpg', 'win32');
+  assert.equal(protectedAttachmentPath(protectedFile, { platform: 'win32', home: 'C:\\synthetic' }), true);
+});
+
+test('Windows Desktop drive-path image is readable while the wrapper only presents the request',
+  { skip: process.platform !== 'win32' }, async t => {
+    const { file } = await files(t);
+    const displayedPath = file.replaceAll('\\', '/');
+    const raw = envelope(['## example.png: ' + displayedPath + '\nImage attachment: true'], '合成图片问题');
+    const rpc = new Rpc([{ type: 'text', text: raw }, { type: 'localImage', path: path.toNamespacedPath(file) }]);
+    const thread = new ScopedThread({ rpc, threadId: 'selected' }); t.after(() => thread.close()); await thread.start();
+    const [item] = thread.snapshot.items;
+    assert.equal(item.text, '合成图片问题');
+    assert.equal(item.images.length, 1);
+    assert.deepEqual((await thread.readImage(item.images[0].id)).bytes, png);
+    assert.ok(!JSON.stringify(item).includes(displayedPath));
+
+    rpc.thread.turns[0].items[0].content = [{ type: 'text', text: raw }, { type: 'image' }];
+    const unbound = new ScopedThread({ rpc, threadId: 'selected' }); t.after(() => unbound.close()); await unbound.start();
+    assert.equal(unbound.snapshot.items[0].images, undefined, 'redacted image does not grant access to a text path');
+  });
 
 test('unmatched attachments, ordinary text, incomplete wrappers and assistant messages remain readable', () => {
   const file = '/synthetic/example.png', images = imageRefs('item', [{ type: 'localImage', path: file }], 'key');
@@ -307,6 +344,7 @@ test('admitted guest receives bounded PNG chunks through the real relay; arbitra
   rpc.thread.turns[0].items.push({ id: 'reply', type: 'agentMessage', text: `回复图片\n\n![README 页内播放实测](${file})` });
   const room = await new SharedRoom({ relayUrl: relay.url, registrationSecret, threadId: 'selected', rpcFactory: async () => rpc }).start(); t.after(() => room.close());
   const messages = [], guest = new WebSocket(relay.url.replace('http:', 'ws:') + '/guest', { origin: relay.url });
+  sealedGuest(guest, { key: room.e2eeKey });
   t.after(() => guest.terminate()); guest.on('message', b => messages.push(JSON.parse(b))); await once(guest, 'open');
   guest.send(JSON.stringify({ type: 'join', roomId: room.roomId, inviteToken: room.inviteToken, name: 'Synthetic B' }));
   await until(() => room.guests.size === 1); assert.equal(messages.some(m => m.type === 'data'), false);

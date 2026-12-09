@@ -14,6 +14,10 @@ import { startRelay } from '../lib/relay.mjs';
 import { secret } from '../lib/host.mjs';
 import { lanEntryHostname } from '../lib/lan-network.mjs';
 import { openLanSettings } from '../lib/lan-settings.mjs';
+import { sealedGuest } from './helpers/e2ee-peers.mjs';
+import { e2ee } from '../lib/e2ee.mjs';
+import { lanE2eeKey } from '../lib/host.mjs';
+const lanServices = [];
 
 const address = '192.168.44.11';
 const resourceRoot = new URL('../', import.meta.url).pathname;
@@ -26,6 +30,8 @@ async function peer(t, origin, route, lan = false) {
   if (lan) url.hostname = '127.0.0.1';
   url.protocol = 'ws:';
   const ws = new WebSocket(url, { origin, ...(lan ? { headers: { Host: new URL(origin).host } } : {}) });
+  // LAN rooms derive their key from the service's registration secret and room ID.
+  if (route === '/guest') sealedGuest(ws, { key: roomId => lanE2eeKey(lanServices.at(-1).registrationSecret, roomId) });
   const messages = [];
   ws.on('message', bytes => messages.push(JSON.parse(bytes))); ws.on('error', () => {});
   t.after(() => ws.terminate()); await once(ws, 'open');
@@ -33,7 +39,8 @@ async function peer(t, origin, route, lan = false) {
 }
 async function fixture(t, { hostname = null } = {}) {
   const root = await fs.mkdtemp('/tmp/co2-lan-restart-'), runtimeDir = path.join(root, '.coop');
-  const services = [], daemons = [], calls = [];
+  const services = lanServices, daemons = [], calls = [];
+  services.length = 0;
   let available = true, desktop = true, occupied = false, healthy = true, currentAddress = address;
   const dependencies = {
     publishLanBonjour: async selected => hostname && ({ hostname, entryHostname: lanEntryHostname(hostname, selected), isCurrent: async () => true, close: async () => {} }),
@@ -133,7 +140,8 @@ test('LAN service restores the same origin, receipt and explicit approval flow a
   const guest = await peer(t, origin, '/recovery', true);
   guest.send({ type: 'status', ...original });
   assert.equal((await until(() => guest.messages.find(m => m.type === 'recovery-status'))).status, 'recoverable');
-  const input = { type: 'request', ...original, requestId: randomUUID(), receiptToken: secret(), visitorToken: secret(), name: 'Synthetic guest' };
+  const seal = e2ee.recoveryKeyPair();
+  const input = { type: 'request', ...original, requestId: randomUUID(), receiptToken: secret(), visitorToken: secret(), name: 'Synthetic guest', sealKey: seal.pub };
   guest.send(input);
   const pending = await until(() => guest.messages.find(m => m.status === 'pending'));
   const disk = await fs.readFile(path.join(f.runtimeDir, 'lan-invite-recovery.json'), 'utf8');
@@ -149,6 +157,9 @@ test('LAN service restores the same origin, receipt and explicit approval flow a
   local.send({ type: 'approve-recovery', requestId: input.requestId });
   const approved = await until(() => resumed.messages.find(m => m.status === 'approved'));
   const target = new URLSearchParams(new URL(approved.inviteUrl).hash.slice(1));
+  assert.equal(target.has('k'), false);
+  assert.equal(e2ee.openRecoveryKey({ secret: seal.secret, sealed: approved.sealedKey, requestId: input.requestId }),
+    lanE2eeKey(third.registrationSecret, target.get('room')));
   const admitted = await peer(t, origin, '/guest', true);
   admitted.send({ type: 'join', roomId: target.get('room'), inviteToken: target.get('invite'), name: input.name, sessionId: input.visitorToken });
   await until(() => admitted.messages.some(m => m.type === 'admitted') && admitted.messages.some(m => m.payload?.type === 'snapshot'));
@@ -157,6 +168,25 @@ test('LAN service restores the same origin, receipt and explicit approval flow a
   await third.close(); const fourth = await f.start();
   assert.equal(fourth.recovery.status(original, origin).status, 'unavailable');
   assert.equal(fourth.recovery.watch(input, origin).status, 'unavailable');
+});
+
+test('a recovery probe while the helper shuts down sees the final checkpoint, so the page keeps its identity', async t => {
+  // F6: guests told `paused` probe /recovery after the broker checkpoints but before the relay stops.
+  const f = await fixture(t), first = await f.start(), { room } = await share(f, first, '1d');
+  const origin = first.inviteOrigin, invitation = { roomId: room.roomId, inviteToken: room.inviteToken };
+  const probe = await peer(t, origin, '/recovery', true), dispose = first.dispose.bind(first);
+  let during;
+  first.dispose = async options => {
+    probe.send({ type: 'status', ...invitation });
+    during = await until(() => probe.messages.find(m => m.type === 'recovery-status'));
+    return dispose(options);
+  };
+  await first.close();
+  assert.equal(during.status, 'recoverable', 'unavailable makes the guest page forget its identity');
+  const second = await f.start(), after = await peer(t, origin, '/recovery', true);
+  after.send({ type: 'status', ...invitation });
+  assert.notEqual((await until(() => after.messages.find(m => m.type === 'recovery-status'))).status, 'unavailable');
+  assert.equal(second.inviteOrigin, origin);
 });
 
 for (const crash of [false, true]) test(`returning LAN members reopen the same invitation after ${crash ? 'a crash checkpoint' : 'clean shutdown'}`, async t => {
@@ -181,8 +211,8 @@ for (const crash of [false, true]) test(`returning LAN members reopen the same i
   const removedId = await admit(removed);
   local.send({ type: 'remove-guest', roomId: room.roomId, guestId: removedId });
   await until(() => !room.guests.has(removedId));
-  local.send({ type: 'set-message-policy', roomId: room.roomId, requireApproval: true });
-  await until(() => room.requireApproval);
+  local.send({ type: 'set-message-approval', role: 'visitor', required: true });
+  await until(() => room.view().requireApproval);
 
   const file = path.join(f.runtimeDir, 'lan-invite-recovery.json');
   const checkpoint = await fs.readFile(file, 'utf8');
@@ -219,7 +249,7 @@ for (const crash of [false, true]) test(`returning LAN members reopen the same i
   assert.equal(second.owner.rooms.size, 1);
   assert.equal(target.view().inviteUrl, room.view().inviteUrl);
   assert.equal(target.inviteExpiresAt, room.inviteExpiresAt);
-  assert.equal(target.requireApproval, true);
+  assert.equal(target.view().requireApproval, true);
   assert.ok([...target.guests.values()].some(g => g.participantId === participant));
   const outsider = await join(secret());
   const pending = await until(() => outsider.messages.find(m => m.type === 'pending'));
@@ -343,7 +373,7 @@ test('foreground manager disconnect preserves enabled recovery but never restore
   assert.equal(second.service.inviteOrigin, origin);
   assert.equal(second.service.recovery.status(original, origin).status, 'recoverable');
   assert.deepEqual(f.calls.slice(before), ['attach'], 'unavailable Desktop cannot supply a transcript');
-  const input = { ...original, requestId: randomUUID(), receiptToken: secret(), visitorToken: secret(), name: 'Synthetic foreground guest' };
+  const input = { ...original, requestId: randomUUID(), receiptToken: secret(), visitorToken: secret(), name: 'Synthetic foreground guest', sealKey: e2ee.recoveryKeyPair().pub };
   const guest = await peer(t, origin, '/recovery', true);
   guest.send({ type: 'request', ...input });
   await until(() => guest.messages.some(message => message.status === 'pending'));

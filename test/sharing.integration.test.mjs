@@ -13,6 +13,8 @@ import { startOwner, secret } from '../lib/host.mjs';
 import { startRelay } from '../lib/relay.mjs';
 import { InviteRecovery } from '../lib/invite-recovery.mjs';
 import { startResponsesFixture } from './fixtures/responses-server.mjs';
+import { sealedGuest } from './helpers/e2ee-peers.mjs';
+import { e2ee } from '../lib/e2ee.mjs';
 
 let binary;
 if (process.env.CODEX_COOP_INTEGRATION === '1') { try { binary = resolveCli().cliPath; } catch {} }
@@ -33,8 +35,9 @@ async function until(predicate, description, timeout = 10000) {
   throw new Error(`Timed out waiting for ${description}`);
 }
 
-async function connect(url, origin, peers) {
+async function connect(url, origin, peers, key) {
   const ws = new WebSocket(url, { origin, handshakeTimeout: 3000, perMessageDeflate: false });
+  if (key) sealedGuest(ws, { key });
   const messages = [];
   const peer = { ws, messages, closed: false, send: value => ws.send(JSON.stringify(value)) };
   peers.push(peer);
@@ -137,7 +140,11 @@ stream_max_retries = 0
   assert.equal(baselineRequests, 2);
   const registrationSecret = secret();
   relay = await startRelay({ registrationSecret, publicDir: assets, recovery });
-  owner = await startOwner({ socketPath, relayUrl: relay.url, registrationSecret, ownerDir: assets, recovery, connection: { state: 'local' } });
+  // Rooms see only a host session; keep the app-server RPCs they open so the
+  // test can inject raw events below the Codex provider.
+  const roomRpcs = [];
+  owner = await startOwner({ socketPath, relayUrl: relay.url, registrationSecret, ownerDir: assets, recovery, connection: { state: 'local' },
+    rpcFactory: async (...args) => { const rpc = await RpcClient.connect(...args); roomRpcs.push(rpc); return rpc; } });
   const ownerWsUrl = owner.baseUrl.replace(/^http/, 'ws') + '/owner';
   const ownerToken = new URLSearchParams(new URL(owner.url).hash.slice(1)).get('owner');
 
@@ -159,7 +166,7 @@ stream_max_retries = 0
   assert.equal(room.threadId, selected.threadId);
 
   async function join(name) {
-    const peer = await connect(relay.url.replace(/^http/, 'ws') + '/guest', relay.url, peers);
+    const peer = await connect(relay.url.replace(/^http/, 'ws') + '/guest', relay.url, peers, room.e2eeKey);
     peer.send({ type: 'join', roomId: room.roomId, inviteToken: room.inviteToken, name });
     const pending = await until(() => peer.messages.find(message => message.type === 'pending'), 'pending guest');
     await until(() => room.guests.has(pending.guestId), 'local join request');
@@ -208,11 +215,11 @@ stream_max_retries = 0
 
   await t.test('other-thread events and metadata stay out; selected tool bodies require a detail request', async () => {
     // Exercise defensive filtering even if a future app-server broadcasts broadly.
-    room.rpc.emit('notification', { method: 'item/started', params: { threadId: other.threadId, turnId: other.turnId,
+    roomRpcs.at(-1).emit('notification', { method: 'item/started', params: { threadId: other.threadId, turnId: other.turnId,
       item: { id: 'foreign-item', type: 'agentMessage', text: 'SECRET_FOREIGN_EVENT' } } });
-    room.rpc.emit('notification', { method: 'item/started', params: { threadId: selected.threadId, turnId: selected.turnId,
+    roomRpcs.at(-1).emit('notification', { method: 'item/started', params: { threadId: selected.threadId, turnId: selected.turnId,
       item: { id: 'tool-item', type: 'commandExecution', aggregatedOutput: 'SECRET_TOOL_OUTPUT', command: 'Synthetic selected-thread command' } } });
-    room.rpc.emit('notification', { method: 'item/started', params: { threadId: selected.threadId, turnId: selected.turnId,
+    roomRpcs.at(-1).emit('notification', { method: 'item/started', params: { threadId: selected.threadId, turnId: selected.turnId,
       item: { id: 'text-with-metadata', type: 'agentMessage', text: 'Safe visible text', cwd: 'SECRET_METADATA_PATH', reasoning: 'SECRET_REASONING' } } });
     await until(() => guest.peer.messages.some(message => message.type === 'data' && message.payload.items?.some(item => item.text === 'Safe visible text')), 'sanitized live message');
     assert.equal(JSON.stringify(guest.peer.messages).includes('SECRET_'), false);
@@ -238,8 +245,11 @@ stream_max_retries = 0
         && message.payload.status === 'running' && message.payload.items.some(item => item.text.includes('Synthetic answer 3'))), 'real-time streamed assistant text');
     } finally { held.release(); held.complete(); }
     await until(() => backendEvents.some(event => event.method === 'turn/completed' && event.params.threadId === selected.threadId && event.params.turn.id === pending.turnId), 'guest turn completion');
+    // The host deduplicates sealed input and repeats the existing status.
+    const answered = () => guest.peer.messages.filter(message => message.payload?.requestId === proposal.requestId && message.payload.status === 'accepted').length;
+    const answeredBefore = answered();
     guest.peer.send(proposal);
-    await until(() => guest.peer.messages.some(message => message.type === 'duplicate' && message.requestId === proposal.requestId), 'duplicate input rejection');
+    await until(() => answered() > answeredBefore, 'duplicate input answered without dispatch');
     await delay(100);
     assert.equal(fixture.requests.length, baselineRequests + 1);
     const history = await ownerRpc.request('thread/read', { threadId: selected.threadId, includeTurns: true });
@@ -314,16 +324,20 @@ stream_max_retries = 0
     await until(() => direct.peer.messages.some(m => m.payload?.type === 'snapshot' && m.payload.status === 'idle'
       && m.payload.items.some(i => i.text === 'Synthetic answer 5')
       && m.payload.items.some(i => i.text === input.text && i.author?.name === 'Synthetic direct guest' && i.author.kind === 'guest')), 'automatic reply and author stream');
+    // Sealed frames are deduplicated by the host, which repeats the existing status.
+    const statuses = () => direct.peer.messages.filter(m => m.payload?.requestId === input.requestId && m.payload.status === 'accepted').length;
+    const before = statuses();
     direct.peer.send(input);
-    await until(() => direct.peer.messages.some(m => m.type === 'duplicate' && m.requestId === input.requestId), 'automatic input duplicate rejected');
+    await until(() => statuses() > before, 'automatic input duplicate answered with its existing status');
     assert.equal(fixture.requests.length, baselineRequests + 3);
     assert.equal((await ownerRpc.request('thread/read', { threadId: other.threadId, includeTurns: true })).thread.turns.length, 1);
   });
   await t.test('expired invitation recovery requires a local decision, returns to the same thread and grants only its requester', async () => {
     const count = fixture.requests.length;
     room.close({ reason: 'expired' });
+    const seal = e2ee.recoveryKeyPair();
     const request = { type: 'request', roomId: room.roomId, inviteToken: room.inviteToken,
-      requestId: randomUUID(), receiptToken: secret(), visitorToken: secret(), name: 'Synthetic late recipient' };
+      requestId: randomUUID(), receiptToken: secret(), visitorToken: secret(), name: 'Synthetic late recipient', sealKey: seal.pub };
     const recoveryPeer = await connect(relay.url.replace(/^http/, 'ws') + '/recovery', relay.url, peers);
     recoveryPeer.send(request);
     await until(() => recoveryPeer.messages.some(m => m.type === 'recovery-request' && m.status === 'pending'), 'recovery request saved');
@@ -331,14 +345,16 @@ stream_max_retries = 0
     local.send({ type: 'approve-recovery', requestId: request.requestId });
     const approved = await until(() => recoveryPeer.messages.find(m => m.type === 'recovery-request' && m.status === 'approved'), 'recovery approved');
     const fragment = new URLSearchParams(new URL(approved.inviteUrl).hash.slice(1));
-    const recovered = await connect(relay.url.replace(/^http/, 'ws') + '/guest', relay.url, peers);
+    assert.equal(fragment.has('k'), false, 'the recovered key never travels in clear');
+    const key = e2ee.openRecoveryKey({ secret: seal.secret, sealed: approved.sealedKey, requestId: request.requestId });
+    const recovered = await connect(relay.url.replace(/^http/, 'ws') + '/guest', relay.url, peers, key);
     recovered.send({ type: 'join', roomId: fragment.get('room'), inviteToken: fragment.get('invite'), name: request.name, sessionId: request.visitorToken });
     const snapshot = await until(() => recovered.messages.find(m => m.payload?.type === 'snapshot'), 'recovered thread snapshot');
     assert.ok(snapshot.payload.items.some(item => item.text === 'Visible shared seed'));
     assert.equal(JSON.stringify(recovered.messages).includes('SECRET_UNSHARED_CONVERSATION'), false);
     assert.ok(recovered.messages.some(m => m.type === 'admitted'));
     assert.equal(fixture.requests.length, count, 'recovery never sends an Agent message');
-    const stranger = await connect(relay.url.replace(/^http/, 'ws') + '/guest', relay.url, peers);
+    const stranger = await connect(relay.url.replace(/^http/, 'ws') + '/guest', relay.url, peers, key);
     stranger.send({ type: 'join', roomId: fragment.get('room'), inviteToken: fragment.get('invite'), name: request.name, sessionId: secret() });
     await until(() => stranger.messages.some(m => m.type === 'pending'), 'same-name stranger awaits admission');
     await delay(50);

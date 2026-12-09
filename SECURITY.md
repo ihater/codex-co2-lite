@@ -6,4 +6,4 @@ Use **Security → Advisories → Report a vulnerability** on GitHub. If that op
 
 In the private report, include the Co² build, Codex Desktop and OS versions, steps to reproduce with synthetic data, and the access you expected versus what happened. Omit live invitations, credentials, real conversations, authentication files, SQLite databases, session logs and diagnostic archives. Revoke any invitation or visitor credential you accidentally shared.
 
-For guest permissions, encryption and revocation, see the [sharing boundary](README.en.md#security-boundary).
+For guest permissions, encryption and revocation, see the [sharing boundaries](README.en.md#security-at-a-glance).
