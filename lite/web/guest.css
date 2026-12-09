@@ -1,0 +1,63 @@
+:root {
+  --ink: #24262c;
+  --secondary: #616673;
+  --border: #e7e9ee;
+  --surface: #fff;
+  --subtle: #f5f6f8;
+  --accent: #3349a3;
+}
+
+body, .composer { background: var(--surface); }
+.reading-width { width: min(100% - 48px, 800px); }
+.masthead { min-height: 72px; background: var(--surface); }
+.thread-heading { min-width: 0; }
+.thread-heading p { margin: 0 0 2px; color: var(--secondary); font-size: 11px; }
+.thread-heading h1 { font-size: 17px; }
+.status-pill { border: 1px solid var(--border); border-radius: 999px; padding: 5px 9px; }
+.agent-status[data-running='true'] { color: var(--accent); }
+.transcript { padding-block: 14px 32px; }
+.message { margin: 20px 0 32px; line-height: 1.7; }
+.message .message-author { color: var(--secondary); font-size: 12px; font-weight: 600; }
+.message-assistant .message-author { display: block; }
+.message-user { max-width: 86%; margin-left: auto; }
+.message-user > .message-text { color: var(--ink); background: #edf0fa; border-radius: 20px 20px 5px 20px; }
+.message .markdown a[href] { color: var(--accent); }
+.message .markdown a:not([href]) { color: inherit; }
+.message .markdown :not(pre) > code { background: #e9ecf4; color: #273360; }
+.message .markdown th { background: var(--subtle); }
+.message .markdown td, .message .markdown th { border-color: var(--border); }
+.message .markdown blockquote { color: var(--secondary); border-color: #a9b5e0; }
+.message-activity { margin: 10px 0 20px; font-size: 13px; }
+.message-activity details { background: var(--subtle); border: 1px solid var(--border); border-radius: 10px; }
+.message-activity summary { cursor: pointer; padding: 8px 12px; overflow-wrap: anywhere; color: var(--secondary); }
+.message-activity .message-text { padding: 6px 12px 13px; max-height: 16rem; overflow: auto; }
+
+.code-card { border: 1px solid var(--border); border-radius: 12px; margin-block: 16px; }
+.code-toolbar { display: flex; align-items: center; justify-content: space-between; padding: 5px 12px; gap: 8px; color: var(--secondary); background: var(--subtle); border-radius: 12px 12px 0 0; font-size: 12px; }
+.code-toolbar button { min-height: 34px; padding: 4px 8px; border: 0; border-radius: 6px; background: transparent; color: var(--accent); }
+.code-toolbar button:hover { background: #e9edf8; }
+.message .markdown .code-card pre { margin: 0; border: 0; border-radius: 0 0 12px 12px; background: #fafbfc; color: #273360; max-height: 27rem; padding: 12px; }
+.message .markdown .code-card code { background: transparent; color: inherit; }
+.new-replies-button { color: var(--accent); }
+
+.composer { padding-top: 10px; }
+.compose-box { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0; background: var(--surface); border: 1px solid #d7dce8; box-shadow: 0 3px 14px #2029520c; }
+.compose-box:focus-within { border-color: #8e9ed7; }
+.compose-box textarea { min-height: 46px; }
+.compose-meta { min-height: 42px; justify-content: flex-start; }
+.compose-meta .text-button { border-radius: 50%; padding: 0; min-width: 42px; min-height: 42px; font-size: 21px; }
+.compose-meta .text-button:hover:not(:disabled) { background: var(--subtle); }
+#send-button { margin-left: auto; width: 42px; height: 42px; background: var(--accent); border-color: var(--accent); }
+#proposal-feedback:empty { display: none; }
+#proposal-feedback:not(:empty) { position: static; width: auto; height: auto; margin: 6px 4px 0; padding: 0; overflow: visible; clip: auto; white-space: normal; font-size: 12px; }
+
+@media (max-width: 600px) {
+  .reading-width { width: calc(100% - 28px); }
+  .masthead { min-height: 60px; }
+  .masthead-content, .heading { gap: 8px; }
+  .thread-heading h1 { font-size: 15px; }
+  .agent-status { max-width: 68px; overflow: hidden; text-overflow: ellipsis; }
+  .message { font-size: 15px; }
+  .message-user { max-width: 92%; }
+  .compose-box textarea { font-size: 16px; }
+}

@@ -66,6 +66,13 @@ test('permanent link survives service restart and stop revokes it', async t => {
   const created = await request(port, '/api/shares', { token: state.ownerToken, method: 'POST', body: { threadId: thread.id, title: thread.name, viewerName: '同事A' } });
   assert.equal(created.status, 201);
   const share = store.snapshot().shares[0];
+  const assets = await Promise.all(['guest.css', 'markdown-it.js', 'markdown.js'].map(name =>
+    fetch(`http://127.0.0.1:${port}/assets/${name}`)));
+  for (const response of assets) {
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get('content-security-policy'), /script-src 'self'/);
+    assert.ok((await response.text()).length);
+  }
   const firstGuest = await connectGuest(port, share);
   assert.equal(firstGuest.message.snapshot.status, 'offline');
   firstGuest.socket.close();

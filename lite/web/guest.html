@@ -8,6 +8,9 @@
   <meta name="description" content="Codex Co2 Lite 共享会话">
   <title>Co2 Lite · 共享会话</title>
   <link rel="stylesheet" href="/assets/co2-style.css">
+  <link rel="stylesheet" href="/assets/guest.css">
+  <script defer src="/assets/markdown-it.js"></script>
+  <script defer src="/assets/markdown.js"></script>
   <script type="module" src="/assets/guest.js"></script>
 </head>
 <body>
@@ -15,7 +18,10 @@
     <header class="masthead">
       <div class="masthead-content reading-width">
         <div class="heading">
-          <h1 id="thread-title">共享会话</h1>
+          <div class="thread-heading">
+            <p>Co2 Lite · 共享会话</p>
+            <h1 id="thread-title">正在连接</h1>
+          </div>
           <span id="agent-status" class="agent-status" hidden>Agent 空闲</span>
           <span id="viewer-name" class="sr-only"></span>
         </div>
@@ -32,24 +38,24 @@
         <div id="conversation" class="conversation" tabindex="0" aria-label="已共享的对话记录">
           <div class="reading-width transcript">
             <div id="empty" class="empty-state">
-              <span class="empty-mark" aria-hidden="true">↗</span>
               <h2>正在同步会话</h2>
-              <p>连接后，对话内容会显示在这里。</p>
+              <p id="empty-description">连接后，对话内容会显示在这里。</p>
             </div>
             <div id="messages" class="messages"></div>
           </div>
         </div>
+        <button id="latest" type="button" class="new-replies-button" hidden>↓ 跳到最新</button>
       </section>
       <footer class="composer reading-width">
         <form id="proposal-form">
           <div class="compose-box">
             <div id="compose-attachments" class="compose-attachments" aria-live="polite" hidden></div>
-            <textarea id="proposal-text" rows="1" maxlength="8000" placeholder="补充你的想法…" disabled></textarea>
+            <textarea id="proposal-text" rows="1" maxlength="8000" placeholder="给共享会话发消息…" aria-label="消息" disabled></textarea>
             <input id="attachment-input" type="file" multiple hidden>
             <div class="compose-meta">
               <button id="attach-button" class="text-button" type="button" disabled aria-label="添加图片或附件" title="添加图片或附件，也可粘贴或拖入图片">＋</button>
               <span id="send-mode" role="status">同步中</span>
-              <button id="send-button" class="button button-primary" type="submit" disabled aria-label="发送建议">↑</button>
+              <button id="send-button" class="button button-primary" type="submit" disabled aria-label="发送消息">↑</button>
             </div>
           </div>
         </form>

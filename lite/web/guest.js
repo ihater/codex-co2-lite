@@ -12,10 +12,13 @@ if (token) sessionStorage.setItem(tokenKey, token);
 let socket;
 let reconnectTimer;
 let attempts = 0;
+let canSend = false;
+let submitting = false;
 let uploadsEnabled = false;
 let uploadChunkBytes = 30 * 1024;
 let pendingFiles = [];
 let renderGeneration = 0;
+let previousMessages = '';
 const pending = new Map();
 const objectUrls = new Set();
 const MAX_ATTACHMENTS = 8;
@@ -43,11 +46,12 @@ function feedback(message, error = false) {
   else delete ui.feedback.dataset.kind;
 }
 
-function updateControls(online = socket?.readyState === WebSocket.OPEN) {
-  ui.message.disabled = !online;
-  ui.send.disabled = !online || (!ui.message.value.trim() && !pendingFiles.length);
-  ui.attach.disabled = !online || !uploadsEnabled;
-  ui['send-mode'].textContent = online ? '直接发送' : '同步中';
+function updateControls(online = canSend) {
+  canSend = online;
+  ui.message.disabled = !canSend;
+  ui.send.disabled = !canSend || submitting || pendingFiles.some(file => !file.ready) || (!ui.message.value.trim() && !pendingFiles.length);
+  ui.attach.disabled = !canSend || !uploadsEnabled;
+  ui['send-mode'].textContent = canSend ? '直接发送' : '同步中';
 }
 
 function socketUrl() {
@@ -67,13 +71,10 @@ function connect() {
       attempts = 0; uploadsEnabled = message.uploads === true; uploadChunkBytes = message.uploadChunkBytes || uploadChunkBytes;
       ui['thread-title'].textContent = message.share.title;
       ui['viewer-name'].textContent = message.share.viewerName;
-      renderSnapshot(message.snapshot); status(message.snapshot.status === 'offline' ? '分享者离线' : '已连接', message.snapshot.status === 'offline' ? '' : 'online');
-      updateControls(message.snapshot.status !== 'offline');
+      showSnapshot(message.snapshot);
     } else if (message.type === 'snapshot') {
       uploadsEnabled = message.uploads === true;
-      renderSnapshot(message.snapshot);
-      const online = message.snapshot.status !== 'offline'; status(online ? (message.snapshot.status === 'running' ? '执行中' : '已连接') : '分享者离线', online ? 'online' : '');
-      updateControls(online);
+      showSnapshot(message.snapshot);
     } else if (message.type === 'error') {
       if (message.requestId && pending.has(message.requestId)) { pending.get(message.requestId).reject(new Error(message.message)); pending.delete(message.requestId); }
       else feedback(message.message, true);
@@ -90,6 +91,14 @@ function connect() {
     reconnectTimer = setTimeout(connect, Math.min(10000, 1000 * 2 ** Math.min(attempts++, 4)));
   });
   socket.addEventListener('error', () => {});
+}
+
+function showSnapshot(snapshot) {
+  const online = ['idle', 'running'].includes(snapshot.status);
+  status(online ? '已连接' : snapshot.status === 'restoring' ? '恢复中' : '分享者离线',
+    online ? 'online' : snapshot.status === 'restoring' ? 'connecting' : '');
+  renderSnapshot(snapshot);
+  updateControls(online);
 }
 
 function request(message) {
@@ -116,20 +125,92 @@ async function loadAsset(kind, ref, element, generation) {
   } catch {}
 }
 
+function isNearLatest() {
+  return ui.conversation.scrollHeight - ui.conversation.scrollTop - ui.conversation.clientHeight < 120;
+}
+
+function scrollToLatest() {
+  ui.conversation.scrollTop = ui.conversation.scrollHeight;
+  ui.latest.hidden = true;
+}
+
+function messageBody(value, role) {
+  const body = document.createElement('div');
+  body.className = 'message-body';
+  if (role === 'activity' || typeof window.renderMarkdown !== 'function') {
+    body.textContent = value;
+    return body;
+  }
+  body.classList.add('markdown');
+  window.renderMarkdown(body, value);
+  for (const code of body.querySelectorAll('pre > code')) {
+    const block = code.parentElement;
+    const card = document.createElement('div');
+    card.className = 'code-card';
+    const toolbar = document.createElement('div');
+    toolbar.className = 'code-toolbar';
+    const language = document.createElement('span');
+    language.textContent = code.className.replace(/^language-/, '') || '代码';
+    const copy = document.createElement('button');
+    copy.type = 'button';
+    copy.textContent = '复制';
+    copy.addEventListener('click', async () => {
+      try {
+        if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(code.textContent);
+        else {
+          const selected = window.getSelection();
+          const range = document.createRange();
+          range.selectNodeContents(code);
+          selected.removeAllRanges();
+          selected.addRange(range);
+          if (!document.execCommand('copy')) throw new Error();
+          selected.removeAllRanges();
+        }
+        copy.textContent = '已复制';
+      } catch { copy.textContent = '请选中文字复制'; }
+    });
+    toolbar.append(language, copy);
+    block.replaceWith(card);
+    card.append(toolbar, block);
+  }
+  return body;
+}
+
 function renderSnapshot(snapshot) {
-  const nearBottom = ui.conversation.scrollHeight - ui.conversation.scrollTop - ui.conversation.clientHeight < 120;
+  ui['thread-title'].textContent = snapshot?.title || ui['thread-title'].textContent;
+  ui['agent-status'].hidden = snapshot?.status !== 'running';
+  ui['agent-status'].textContent = 'Agent 执行中';
+  ui['agent-status'].dataset.running = String(snapshot?.status === 'running');
+  ui['empty-description'].textContent = snapshot?.status === 'offline' ? '分享者离线，暂无可显示的会话记录。' : '会话消息会显示在这里。';
+  ui.empty.querySelector('h2').textContent = '暂无消息';
+  ui.notice.hidden = snapshot?.historyTruncated !== true;
+  ui.notice.textContent = ui.notice.hidden ? '' : '当前显示最近的共享记录。';
+  const items = Array.isArray(snapshot?.items) ? snapshot.items : [];
+  const messageSignature = JSON.stringify(items);
+  if (messageSignature === previousMessages) return;
+  previousMessages = messageSignature;
+  const nearBottom = isNearLatest();
+  const expanded = new Set([...ui.messages.querySelectorAll('details[open]')].map(node => node.dataset.itemId));
   const generation = ++renderGeneration;
   for (const url of objectUrls) URL.revokeObjectURL(url); objectUrls.clear();
   const fragment = document.createDocumentFragment();
-  for (const item of snapshot?.items || []) {
+  for (const item of items) {
     if (!item || typeof item.text !== 'string') continue;
     const role = ['user', 'assistant'].includes(item.role) ? item.role : 'activity';
     const article = document.createElement('article'); article.className = `message message-${role}`;
     const label = document.createElement('p'); label.className = 'message-author';
-    label.textContent = item.role === 'user' ? '协作者' : item.role === 'assistant' ? 'Codex' : '执行记录';
+    label.textContent = role === 'user' ? item.author?.name || '协作者' : role === 'assistant' ? 'Codex' : '执行记录';
     const text = document.createElement('div'); text.className = 'message-text';
-    const body = document.createElement('div'); body.className = 'message-body'; body.textContent = item.text;
-    text.append(body); article.append(label, text);
+    text.append(messageBody(item.text, role));
+    if (role === 'activity') {
+      const details = document.createElement('details');
+      details.dataset.itemId = item.id;
+      details.open = expanded.has(item.id);
+      const summary = document.createElement('summary');
+      summary.textContent = item.text.trim().split('\n', 1)[0]?.slice(0, 64) || '执行记录';
+      details.append(summary, text);
+      article.append(details);
+    } else article.append(label, text);
     for (const image of item.images || []) {
       const figure = document.createElement('figure'); figure.className = 'message-image';
       const img = document.createElement('img'); img.alt = image.name || '图片'; img.loading = 'lazy';
@@ -145,11 +226,8 @@ function renderSnapshot(snapshot) {
   }
   ui.messages.replaceChildren(fragment);
   ui.empty.hidden = ui.messages.children.length > 0;
-  ui['thread-title'].textContent = snapshot?.title || ui['thread-title'].textContent;
-  ui['agent-status'].hidden = snapshot?.status === 'offline';
-  ui['agent-status'].textContent = snapshot?.status === 'running' ? 'Agent 执行中' : 'Agent 空闲';
-  ui['agent-status'].dataset.running = String(snapshot?.status === 'running');
-  if (nearBottom) requestAnimationFrame(() => { ui.conversation.scrollTop = ui.conversation.scrollHeight; });
+  if (nearBottom) requestAnimationFrame(scrollToLatest);
+  else ui.latest.hidden = false;
 }
 
 function base64(bytes) {
@@ -231,6 +309,8 @@ async function addFiles(files) {
   }
 }
 
+ui.latest.addEventListener('click', scrollToLatest);
+ui.conversation.addEventListener('scroll', () => { ui.latest.hidden = isNearLatest(); }, { passive: true });
 ui.attach.addEventListener('click', () => ui['file-input'].click());
 ui['file-input'].addEventListener('change', async () => {
   await addFiles(ui['file-input'].files);
@@ -258,16 +338,16 @@ ui.message.addEventListener('keydown', event => {
 ui['message-form'].addEventListener('submit', async event => {
   event.preventDefault();
   const text = ui.message.value;
-  if ((!text.trim() && !pendingFiles.length) || pendingFiles.some(file => !file.ready)) return;
+  if (!canSend || submitting || (!text.trim() && !pendingFiles.length) || pendingFiles.some(file => !file.ready)) return;
   const uploadIds = pendingFiles.map(file => file.id);
-  ui.send.disabled = true; feedback('正在提交');
+  submitting = true; updateControls(); feedback('正在提交');
   try {
     await request({ type: 'submit', requestId: requestId(), text, uploadIds });
     ui.message.value = ''; ui.message.style.height = 'auto';
     for (const entry of pendingFiles) disposePendingFile(entry);
     pendingFiles = []; renderPendingFiles(); feedback('已提交');
   } catch (error) { feedback(error.message, true); }
-  finally { updateControls(); }
+  finally { submitting = false; updateControls(); }
 });
 
 connect();

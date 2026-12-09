@@ -1,6 +1,7 @@
 import http from 'node:http';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { createRequire } from 'node:module';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { WebSocketServer, WebSocket } from 'ws';
 import { attachDesktopCompatible } from '../lib/desktop-connect.mjs';
@@ -14,6 +15,7 @@ import { LiteAgentHub } from './agent-hub.mjs';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const MIME = new Map([['.html', 'text/html; charset=utf-8'], ['.js', 'text/javascript; charset=utf-8'], ['.css', 'text/css; charset=utf-8']]);
+const MARKDOWN_BROWSER = createRequire(import.meta.url).resolve('markdown-it/browser');
 const SECURITY_HEADERS = {
   'Cache-Control': 'no-store',
   'Content-Security-Policy': "default-src 'self'; connect-src 'self' ws:; img-src 'self' blob: data:; style-src 'self'; script-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
@@ -84,7 +86,7 @@ export class LiteService {
     this.closed = false;
   }
 
-  async start() {
+  async start({ loopbackOnly = false } = {}) {
     await fs.mkdir(this.runtimeDir, { recursive: true, mode: 0o700 });
     await fs.chmod(this.runtimeDir, 0o700);
     this.server = http.createServer((req, res) => void this.route(req, res));
@@ -93,7 +95,7 @@ export class LiteService {
     this.server.on('clientError', (_error, socket) => socket.destroy());
     await new Promise((resolve, reject) => {
       this.server.once('error', reject);
-      this.server.listen(this.port, '0.0.0.0', () => { this.server.off('error', reject); resolve(); });
+      this.server.listen(this.port, loopbackOnly ? '127.0.0.1' : '0.0.0.0', () => { this.server.off('error', reject); resolve(); });
     });
     this.connectDesktop();
     void this.prepareAgentPlugin();
@@ -167,7 +169,9 @@ export class LiteService {
 
   async staticFile(res, name) {
     if (!/^[a-z0-9._-]+$/i.test(name)) return sendJson(res, 404, { error: '未找到资源' });
-    const file = path.join(this.webRoot, name);
+    const file = name === 'markdown-it.js' ? MARKDOWN_BROWSER
+      : name === 'markdown.js' ? path.join(this.root, 'public', name)
+        : path.join(this.webRoot, name);
     const bytes = await fs.readFile(file).catch(error => error.code === 'ENOENT' ? null : Promise.reject(error));
     if (!bytes) return sendJson(res, 404, { error: '未找到资源' });
     res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': MIME.get(path.extname(file)) ?? 'application/octet-stream', 'Content-Length': bytes.length });
