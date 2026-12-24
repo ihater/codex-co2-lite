@@ -111,18 +111,49 @@ function request(message) {
   });
 }
 
-function assetUrl(kind, id, original = false) {
-  return `/api/shares/${shareId}/${kind}/${id}${original ? '?original=1' : ''}`;
+async function loadAsset(ref, element, generation) {
+  try {
+    const response = await fetch(`/api/shares/${shareId}/images/${ref.id}`, { headers: { 'X-Share-Token': token } });
+    if (!response.ok) return;
+    const bytes = await response.blob();
+    if (generation !== renderGeneration) return;
+    const url = URL.createObjectURL(bytes); objectUrls.add(url);
+    element.src = url;
+  } catch {}
 }
 
-async function loadAsset(kind, ref, element, generation) {
-  try {
-    const response = await fetch(assetUrl(kind, ref.id, kind === 'files'), { headers: { 'X-Share-Token': token } });
-    if (!response.ok || generation !== renderGeneration) return;
-    const url = URL.createObjectURL(await response.blob()); objectUrls.add(url);
-    if (kind === 'images') element.src = url;
-    else { element.dataset.url = url; element.disabled = false; }
-  } catch {}
+function fileDownload(file) {
+  const figure = document.createElement('figure');
+  figure.className = 'message-file';
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'file-link';
+  const name = String(file.name || '附件').replace(/[\/\\\u0000-\u001f\u007f]/g, '_');
+  button.textContent = `下载原件 · ${name}`;
+  const status = document.createElement('span');
+  status.className = 'file-download-status';
+  status.setAttribute('role', 'status');
+  button.addEventListener('click', async () => {
+    button.disabled = true;
+    status.textContent = '正在下载…';
+    try {
+      const response = await fetch(`/api/shares/${shareId}/files/${file.id}?original=1`, { headers: { 'X-Share-Token': token } });
+      if (!response.ok) throw new Error(response.status === 503 ? '分享者暂时离线' : '附件不可用或共享已撤销');
+      const url = URL.createObjectURL(await response.blob());
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = name;
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      status.textContent = '下载已开始';
+    } catch (error) {
+      status.textContent = `下载失败：${error.message}`;
+    } finally { button.disabled = false; }
+  });
+  figure.append(button, status);
+  return figure;
 }
 
 function isNearLatest() {
@@ -151,24 +182,7 @@ function messageBody(value, role) {
     toolbar.className = 'code-toolbar';
     const language = document.createElement('span');
     language.textContent = code.className.replace(/^language-/, '') || '代码';
-    const copy = document.createElement('button');
-    copy.type = 'button';
-    copy.textContent = '复制';
-    copy.addEventListener('click', async () => {
-      try {
-        if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(code.textContent);
-        else {
-          const selected = window.getSelection();
-          const range = document.createRange();
-          range.selectNodeContents(code);
-          selected.removeAllRanges();
-          selected.addRange(range);
-          if (!document.execCommand('copy')) throw new Error();
-          selected.removeAllRanges();
-        }
-        copy.textContent = '已复制';
-      } catch { copy.textContent = '请选中文字复制'; }
-    });
+    const copy = window.createMarkdownCopyButton(code.textContent, '复制');
     toolbar.append(language, copy);
     block.replaceWith(card);
     card.append(toolbar, block);
@@ -214,13 +228,15 @@ function renderSnapshot(snapshot) {
     for (const image of item.images || []) {
       const figure = document.createElement('figure'); figure.className = 'message-image';
       const img = document.createElement('img'); img.alt = image.name || '图片'; img.loading = 'lazy';
-      figure.append(img); article.append(figure); void loadAsset('images', image, img, generation);
+      figure.append(img); article.append(figure); void loadAsset(image, img, generation);
     }
     for (const file of item.files || []) {
-      const figure = document.createElement('figure'); figure.className = 'message-file';
-      const button = document.createElement('button'); button.type = 'button'; button.className = 'file-link'; button.textContent = file.name || '附件'; button.disabled = true;
-      button.addEventListener('click', () => { if (button.dataset.url) window.open(button.dataset.url, '_blank', 'noopener'); });
-      figure.append(button); article.append(figure); void loadAsset('files', file, button, generation);
+      if (/^[a-f0-9]{64}$/.test(file?.id ?? '')) article.append(fileDownload(file));
+    }
+    if (role === 'assistant' && item.phase !== 'commentary' && item.text.trim() && window.createMarkdownCopyButton) {
+      const copy = window.createMarkdownCopyButton(item.text);
+      copy.className = 'message-copy';
+      article.append(copy);
     }
     fragment.append(article);
   }

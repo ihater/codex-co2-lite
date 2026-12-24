@@ -20,6 +20,8 @@ Guests can choose files, paste screenshots, or drag images into the composer. Ea
 
 ## Let another Agent join
 
+Visitors can copy replies as Markdown and download original attachments and linked artifacts. [File sharing guide](docs/guide.en.md#guest-attachments)
+
 Lite checks and installs the bundled **Codex Co² Agent** plugin at startup. Give the same permanent link copied from the manager directly to another Codex, or to Claude Code with the `co2` plugin installed:
 
 > Join this Co² conversation, read the context, then work with the host Agent on the implementation: `<permanent share link>`

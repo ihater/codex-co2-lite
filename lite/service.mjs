@@ -252,9 +252,16 @@ export class LiteService {
       const value = image ? await runtime.thread.readImage(match[2])
         : await runtime.thread.readFile(match[2], { representation: url.searchParams.get('original') === '1' ? 'original' : 'preview' });
       const ref = runtime.snapshot.items.flatMap(item => image ? item.images ?? [] : item.files ?? []).find(item => item.id === match[2]);
-      const filename = String(ref?.name || (image ? 'image' : 'attachment')).replace(/[\r\n"\\]/g, '_');
-      res.writeHead(200, { ...SECURITY_HEADERS, 'Cache-Control': 'private, max-age=60', 'Content-Type': value.mime,
-        'Content-Length': value.bytes.length, 'Content-Disposition': `${image ? 'inline' : 'attachment'}; filename="${filename}"` });
+      const currentShare = this.getShare(share.id);
+      if (!currentShare || currentShare.token !== share.token || this.runtimes.get(share.id) !== runtime || !ref) {
+        return sendJson(res, 404, { error: '附件不可用' });
+      }
+      const filename = String(ref.name || (image ? 'image' : 'attachment')).toWellFormed().replace(/[\/\\\u0000-\u001f\u007f]/g, '_');
+      const ascii = filename.replace(/[^\x20-\x7e]|["%]/g, '_');
+      const utf8 = encodeURIComponent(filename).replace(/['()*]/g, char => '%' + char.charCodeAt(0).toString(16).toUpperCase());
+      res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': value.mime,
+        'Content-Length': value.bytes.length,
+        'Content-Disposition': `${image ? 'inline' : 'attachment'}; filename="${ascii}"; filename*=UTF-8''${utf8}` });
       res.end(value.bytes);
     } catch { sendJson(res, 404, { error: '附件不可用' }); }
   }

@@ -309,7 +309,7 @@ window.createThreadImages = ({ send, canRead, capabilities = () => [] }) => {
       button.replaceChildren(); label.textContent = view.displayName;
       if (download) {
         download.disabled = !canRead() || ['loading', 'queued'].includes(state.status);
-        download.hidden = !canDownload(state) || !state.expanded && state.status !== 'failed' && !state.problem && !state.previewFailed;
+        download.hidden = !canDownload(state);
       }
       if (state.kind !== 'image' || view.link) {
         const loading = ['queued', 'loading'].includes(state.status), expanded = !!state.expanded && canRead();
@@ -522,9 +522,10 @@ window.createThreadImages = ({ send, canRead, capabilities = () => [] }) => {
         if (!['activity', 'image'].includes(kind) && canDownload(state)) {
           download = document.createElement('button'); download.type = 'button'; download.className = 'file-download preview-download';
           download.setAttribute('aria-label', '下载原件：' + state.name); download.title = '下载原件';
-          const toolbar = document.createElement('span'); toolbar.className = 'file-preview-toolbar'; toolbar.append(download); panel.append(toolbar);
+          download.textContent = '下载原件';
+          figure.append(download);
           download.addEventListener('click', event => { event.preventDefault(); event.stopPropagation?.();
-            if (!canRead() || !canDownload(state)) return;
+            if (states.get(state.id) !== state || !canRead() || !canDownload(state)) return;
             if (state.status === 'ready' && (state.kind === 'image' || state.original)) downloadOriginal(state); else {
               if (state.status === 'ready') release(state, 'idle'); state.expanded = false; state.downloadWhenReady = true; enqueue(state); }
           }); }

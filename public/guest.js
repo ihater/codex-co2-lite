@@ -713,6 +713,11 @@ function renderMessage(item, parent) {
   if (time) { const timestamp = document.createElement('div'); timestamp.className = 'message-timestamp';
     timestamp.textContent = `${String(time.getHours()).padStart(2, '0')}:${String(time.getMinutes()).padStart(2, '0')}`; article.append(timestamp); }
   images?.render([...(item.role === 'assistant' && window.renderMarkdown ? [] : item.images ?? []), ...(item.files ?? []).filter(file => item.role !== 'assistant' || !window.renderMarkdown || file.syntax === undefined)], article, { attachment: item.role === 'user' });
+  if (item.role === 'assistant' && item.phase !== 'commentary' && item.text?.trim() && window.createMarkdownCopyButton) {
+    const copy = window.createMarkdownCopyButton(item.text);
+    copy.className = 'message-copy';
+    article.append(copy);
+  }
   parent.append(article);
 }
 

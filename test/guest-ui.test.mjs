@@ -144,7 +144,7 @@ function browser({ storage = new Map(), persistentStorage = new Map(), storageBl
   class ClockDate extends Date { static now() { return clockNow; } }
   const context = { Date: ClockDate,
     URLSearchParams, URL: PreviewURL, WebSocket: Socket, crypto: webcrypto, Uint8Array, Blob, TextDecoder, atob, btoa,
-    document,
+    document, navigator: { clipboard: { writeText: async value => { document.clipboardText = value; } } },
     window: {
       ...(viewport ? { visualViewport: viewport } : {}),
       ...(notification ? { Notification: notification } : {}),
@@ -212,6 +212,18 @@ function snapshot(socket, revision, items, status = 'running') {
 
 const prompt = { id: 'u-1', role: 'user', text: '只回复 desktop-to-phone-ok，不使用工具' };
 const reply = text => ({ id: 'a-1', role: 'assistant', text });
+
+test('copying an assistant conclusion keeps the original Markdown exactly', async () => {
+  const page = browser({ markdown: true }), socket = page.join();
+  const source = '## 结论\n\n**已完成**\n\n```sh\nnpm test\n```';
+  snapshot(socket, 1, [reply(source), { ...reply('检查中'), id: 'progress', phase: 'commentary' }], 'idle');
+  const actions = nodesByClass(page.elements.messages, 'message-copy');
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0].textContent, '复制 Markdown');
+  await actions[0].trigger('click');
+  assert.equal(page.document.clipboardText, source);
+  assert.equal(actions[0].textContent, '已复制');
+});
 
 test('older Desktop bridges stay text-only even with a stale or incompatible upload policy', () => {
   const page = browser(), e = page.elements;
@@ -1226,7 +1238,7 @@ test('assistant images render at Markdown positions, preserve text, reuse cached
   snapshot(socket, 1, [item]);
   assert.deepEqual(socket.sent.at(-1), { type: 'image-request', imageId });
   let article = page.elements.messages.children[0], text = article.children[1], figure = text.children[1].children[0];
-  assert.equal(article.children.length, 2, 'no duplicate image appended below the reply');
+  assert.equal(article.children.filter(child => child.className !== 'message-copy').length, 2, 'no duplicate image appended below the reply');
   assert.equal(figure.tag, 'span', 'valid inline container inside a Markdown paragraph');
   assert.equal(text.children[0].textContent, '之前'); assert.equal(text.children[2].textContent, '之后');
   const data = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLttAAAAABJRU5ErkJggg==';
@@ -1809,7 +1821,7 @@ test('new file capability requests exact originals, downloads bytes and preserve
   update(1);
   const find = (node, tag) => node.tag === tag ? node : node.children.map(n => find(n, tag)).find(Boolean);
   const figure = find(page.elements.messages, 'span');
-  assert.equal(nodesByClass(figure, 'file-download')[0].hidden, true);
+  assert.equal(nodesByClass(figure, 'file-download')[0].hidden, false);
   figure.children[0].trigger('click');
   assert.deepEqual(socket.sent.at(-1), { type: 'file-request', fileId, representation: 'original' });
   const bytes = Buffer.from('RIFFsyntheticWAVE');
@@ -1817,7 +1829,7 @@ test('new file capability requests exact originals, downloads bytes and preserve
   const audio = find(page.elements.messages, 'audio'); assert.ok(audio); assert.equal(audio.controls, true); assert.equal(audio.autoplay, undefined);
   audio.currentTime = 12; update(2); assert.equal(find(page.elements.messages, 'audio'), audio); assert.equal(audio.currentTime, 12);
   const download = nodesByClass(find(page.elements.messages, 'span'), 'file-download')[0];
-  assert.equal(download.hidden, false); assert.equal(download.textContent, ''); assert.match(download['aria-label'], /下载原件/);
+  assert.equal(download.hidden, false); assert.equal(download.textContent, '下载原件'); assert.match(download['aria-label'], /下载原件/);
   download.trigger('click');
   assert.deepEqual(Buffer.from(await page.urls.created.at(-1).blob.arrayBuffer()), bytes);
   socket.receive({ type: 'revoked' }); assert.equal(audio.paused, true); assert.equal(audio.src, undefined);
@@ -1845,8 +1857,8 @@ test('structured documents and download-only attachments show lazy file cards wi
     assert.equal(nodesByClass(card, 'file-label')[0].textContent, file.name);
     const button = nodesByClass(card, 'attachment-file-button')[0], panel = nodesByClass(card, 'file-preview-panel')[0];
     const download = nodesByClass(card, 'file-download')[0];
-    assert.equal(button['aria-expanded'], 'false'); assert.equal(panel.hidden, true); assert.equal(download.hidden, true);
-    assert.equal(download.textContent, ''); assert.equal(socket.sent.some(message => message.type === 'file-request'), false);
+    assert.equal(button['aria-expanded'], 'false'); assert.equal(panel.hidden, true); assert.equal(download.hidden, false);
+    assert.equal(download.textContent, '下载原件'); assert.equal(socket.sent.some(message => message.type === 'file-request'), false);
     button.trigger('click');
     assert.equal(button['aria-expanded'], 'true'); assert.equal(panel.hidden, false);
     if (kind === 'download') {
@@ -1859,7 +1871,7 @@ test('structured documents and download-only attachments show lazy file cards wi
       for (let n = 0; n < 8; n++) await Promise.resolve();
       assert.equal(mountedKind, kind, 'opening the same card dispatches the format-specific preview');
     }
-    assert.equal(download.hidden, false); assert.equal(download.textContent, '');
+    assert.equal(download.hidden, false); assert.equal(download.textContent, '下载原件');
     socket.receive({ type: 'revoked' });
     const requests = socket.sent.length, blobs = page.urls.created.length;
     button.trigger('click'); download.trigger('click');
@@ -1886,7 +1898,7 @@ test('standalone assistant documents and unknown formats use file cards without 
     assert.match(card.textContent, /下载合成产物/);
     assert.match(page.elements.messages.textContent, /已经完成。.*合成产物.*后续说明。/s);
     const button = nodesByClass(card, 'attachment-file-button')[0], download = nodesByClass(card, 'file-download')[0];
-    assert.equal(button['aria-expanded'], 'false'); assert.equal(download.hidden, true); assert.equal(download.textContent, '');
+    assert.equal(button['aria-expanded'], 'false'); assert.equal(download.hidden, false); assert.equal(download.textContent, '下载原件');
     assert.equal(socket.sent.some(message => message.type === 'file-request'), false);
     if (kind === 'download') {
       button.trigger('click');
@@ -1910,7 +1922,7 @@ test('an inline trace reference downloads its unchanged original on demand', asy
   const download = nodesByClass(link, 'file-download')[0];
   assert.match(link.textContent, /性能记录/);
   assert.match(link.children[0].title, /startup\.trace/);
-  assert.equal(download.hidden, true);
+  assert.equal(download.hidden, false);
   link.children[0].trigger('click');
   assert.equal(download.hidden, false);
   assert.equal(socket.sent.some(message => message.type === 'file-request'), false);
@@ -2003,12 +2015,12 @@ test('structured PDF attachments use compact file cards and download the exact o
   assert.equal(nodesByClass(figure, 'attachment-file-format')[0].textContent, 'PDF');
   assert.equal(nodesByClass(figure, 'file-label')[0].textContent, item.files[0].name);
   assert.equal(socket.sent.some(message => message.type === 'file-request'), false);
-  const download = nodesByClass(figure, 'file-download')[0]; assert.equal(download.hidden, true);
+  const download = nodesByClass(figure, 'file-download')[0]; assert.equal(download.hidden, false);
   figure.children[0].trigger('click');
   assert.deepEqual(socket.sent.at(-1), { type: 'file-request', fileId, representation: 'original' });
   socket.receive({ type: 'data', payload: { type: 'file-chunk', fileId, representation: 'original', mime: 'application/octet-stream', total: 1, index: 0, data: original.toString('base64') } });
   for (let n = 0; n < 8; n++) await Promise.resolve();
-  assert.equal(mounted, 1); assert.equal(download.hidden, false); assert.equal(download.disabled, false); assert.equal(download.textContent, '');
+  assert.equal(mounted, 1); assert.equal(download.hidden, false); assert.equal(download.disabled, false); assert.equal(download.textContent, '下载原件');
   download.trigger('click');
   const downloaded = Buffer.from(await page.urls.created.at(-1).blob.arrayBuffer());
   assert.equal(createHash('sha256').update(downloaded).digest('hex'), createHash('sha256').update(original).digest('hex'));
@@ -2026,17 +2038,17 @@ test('legacy Office output opens a download-only notice without reading or parsi
   socket.receive({ type: 'data', payload: { type: 'snapshot', revision: 1, status: 'idle', capabilities: ['file-original'], items: [item] } });
   const figure = nodesByClass(page.elements.messages, 'document-file')[0], download = nodesByClass(figure, 'file-download')[0];
   assert.ok(figure); assert.equal(nodesByClass(page.elements.messages, 'attachment-file').length, 0);
-  assert.equal(download.hidden, true); assert.equal(socket.sent.some(message => message.type === 'file-request'), false);
+  assert.equal(download.hidden, false); assert.equal(socket.sent.some(message => message.type === 'file-request'), false);
   figure.children[0].trigger('click');
   assert.match(figure.textContent, /此格式暂不支持网页预览，可下载原件查看/);
-  assert.equal(download.hidden, false); assert.equal(download.textContent, '');
+  assert.equal(download.hidden, false); assert.equal(download.textContent, '下载原件');
   assert.equal(socket.sent.some(message => message.type === 'file-request'), false);
   download.trigger('click');
   assert.deepEqual(socket.sent.at(-1), { type: 'file-request', fileId, representation: 'original' });
   socket.receive({ type: 'data', payload: { type: 'file-chunk', fileId, representation: 'original', mime: 'application/octet-stream', total: 1, index: 0, data: original.toString('base64') } });
   for (let n = 0; n < 8; n++) await Promise.resolve();
   assert.equal(mounted, 0); assert.deepEqual(Buffer.from(await page.urls.created.at(-1).blob.arrayBuffer()), original);
-  assert.equal(download.hidden, true, 'download completion does not automatically reopen a panel');
+  assert.equal(download.hidden, false, 'download stays available after completion');
   assert.equal(nodesByClass(figure, 'file-rich-preview').length, 0);
   socket.receive({ type: 'revoked' }); const before = page.urls.created.length; download.trigger('click'); assert.equal(page.urls.created.length, before);
 });
@@ -2223,7 +2235,7 @@ test('adding original capability cannot download normalized legacy preview bytes
   const original = Buffer.from([0xff, 0xfe, 0x41, 0x00]);
   socket.receive({ type: 'data', payload: { type: 'file-chunk', fileId, representation: 'original', mime: 'application/octet-stream', index: 0, total: 1, data: original.toString('base64') } });
   assert.deepEqual(Buffer.from(await page.urls.created.at(-1).blob.arrayBuffer()), original);
-  assert.equal(download.hidden, true, 'download-only completion leaves the preview collapsed');
+  assert.equal(download.hidden, false, 'download stays available with the preview collapsed');
 });
 
 test('failed file previews keep an original-download icon without opening a download-only response', async () => {
@@ -2231,7 +2243,7 @@ test('failed file previews keep an original-download icon without opening a down
   socket.receive({ type: 'data', payload: { type: 'snapshot', revision: 1, status: 'idle', capabilities: ['file-original'],
     items: [{ ...prompt, files: [{ id: fileId, name: 'synthetic.pdf', kind: 'pdf' }] }] } });
   const figure = nodesByClass(page.elements.messages, 'message-file')[0], download = nodesByClass(figure, 'file-download')[0];
-  assert.equal(download.hidden, true); assert.equal(download.textContent, '');
+  assert.equal(download.hidden, false); assert.equal(download.textContent, '下载原件');
   figure.children[0].trigger('click');
   socket.receive({ type: 'data', payload: { type: 'file-unavailable', fileId } });
   assert.equal(download.hidden, false); assert.equal(download.disabled, false);
@@ -2240,7 +2252,7 @@ test('failed file previews keep an original-download icon without opening a down
   const bytes = Buffer.from('original synthetic PDF bytes');
   socket.receive({ type: 'data', payload: { type: 'file-chunk', fileId, representation: 'original', mime: 'application/octet-stream', index: 0, total: 1, data: bytes.toString('base64') } });
   assert.deepEqual(Buffer.from(await page.urls.created.at(-1).blob.arrayBuffer()), bytes);
-  assert.equal(download.hidden, true); assert.equal(nodesByClass(figure, 'file-rich-preview').length, 0);
+  assert.equal(download.hidden, false); assert.equal(nodesByClass(figure, 'file-rich-preview').length, 0);
   assert.match(figure.children[0].textContent, /synthetic\.pdf/);
 });
 

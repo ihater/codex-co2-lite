@@ -109,9 +109,12 @@ test('one permanent link admits an Agent without approval, submits work, and dow
     body: { threadId: thread.id, title: thread.name, viewerName: 'Agent 同事' } });
   assert.equal(created.status, 201);
   const share = store.snapshot().shares[0];
-  const imageId = 'a'.repeat(64), submitted = [];
+  const imageId = 'a'.repeat(64), fileId = 'b'.repeat(64), submitted = [];
+  const name = '决策记录（评审）.md';
+  const original = Buffer.from('# 决策\r\n\r\n保留原文。\r\n');
   const snapshot = { type: 'snapshot', title: thread.name, status: 'idle', revision: 1,
-    items: [{ id: 'image-message', role: 'assistant', text: '查看截图', images: [{ id: imageId, name: 'screen.png' }] }] };
+    items: [{ id: 'image-message', role: 'assistant', text: '查看截图与决策', images: [{ id: imageId, name: 'screen.png' }],
+      files: [{ id: fileId, name, kind: 'markdown' }] }] };
   service.runtimes.set(share.id, { snapshot, uploadsEnabled: true,
     thread: {
       submitApproved: async (text, requestId, options) => {
@@ -119,6 +122,11 @@ test('one permanent link admits an Agent without approval, submits work, and dow
         submitted.push({ text, requestId, author: options.author }); return { kind: 'accepted' };
       },
       readImage: async id => ({ mime: 'image/png', bytes: Buffer.from(id === imageId ? 'synthetic-png' : '') }),
+      readFile: async (id, { representation }) => {
+        assert.equal(id, fileId);
+        assert.equal(representation, 'original');
+        return { mime: 'application/octet-stream', bytes: original };
+      },
       close() {},
     }, rpc: { close() {} }, uploads: { close() {} } });
 
@@ -138,8 +146,19 @@ test('one permanent link admits an Agent without approval, submits work, and dow
   assert.equal(image.mime, 'image/png');
   assert.equal(image.bytes.toString(), 'synthetic-png');
 
+  const download = `http://127.0.0.1:${port}/api/shares/${share.id}/files/${fileId}?original=1`;
+  assert.equal((await fetch(download)).status, 401);
+  const downloadOptions = { headers: { 'X-Share-Token': share.token } };
+  const response = await fetch(download, downloadOptions);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  const filename = response.headers.get('content-disposition').split("filename*=UTF-8''")[1];
+  assert.equal(decodeURIComponent(filename), name);
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), original);
+
   const rotated = await request(port, `/api/shares/${share.id}/rotate`, { token: state.ownerToken, method: 'POST' });
   assert.equal(rotated.status, 200);
   await until(() => agent.state === 'ended', 'Agent revocation');
   assert.equal(agent.endReason, 'revoked');
+  assert.equal((await fetch(download, downloadOptions)).status, 401);
 });

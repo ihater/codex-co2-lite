@@ -34,7 +34,7 @@ const snapshot = {
       '先运行测试，再检查当前工作区：',
       '```bash\nnpm run lite:test\ngit status --short\n```',
       '> 这是独立预览的演示记录。在下方发送一条消息，即可预览发送和回复。',
-    ].join('\n\n') },
+    ].join('\n\n'), files: [{ id: 'a'.repeat(64), name: '脚本目录决策.md', kind: 'markdown' }] },
   ],
 };
 
@@ -56,6 +56,10 @@ try {
     snapshot, uploads, uploadsEnabled: true,
     thread: {
       close() {},
+      async readFile(id) {
+        if (id !== 'a'.repeat(64)) throw new Error('附件不可用');
+        return { bytes: Buffer.from('# 脚本目录决策\n\n构建和测试分开执行。\n'), mime: 'application/octet-stream' };
+      },
       async submitApproved(text, requestId, { attachments }) {
         snapshot.items.push({ id: requestId, role: 'user', author: { name: '预览访客' }, text },
           { id: `reply-${requestId}`, role: 'assistant', text: `**演示消息已收到。** 本次包含 ${attachments.length} 个附件。` });

@@ -14,6 +14,8 @@ After the connection recovers, restart any stopped shares to continue. Sent mess
 
 ## Guest attachments
 
+Use **复制 Markdown** below a reply to copy its Markdown source. Use **下载原件** to save a conversation attachment or a file linked in a Codex reply. To share a supplementary document, attach it to the conversation or ask Codex to include a Markdown link to the document it produced.
+
 On macOS and Windows, new shares that use the bridge plugin allow guest attachments by default when the conversation supports them. Guests can paste screenshots, select or drop files, and send them with or without a message. Files are stored on the host’s computer. To accept only text for a share, turn off **Allow guests to send screenshots and attachments** under **Settings → Messages and approvals**.
 
 ## Let Claude Code join (preview)

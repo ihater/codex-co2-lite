@@ -113,4 +113,28 @@
     try { appendTokens(container, parser.parse(text, {}), container.ownerDocument || document, { index: 0, linkIndex: 0, render: renderImage, file: renderFile, lines: text.split(/\r?\n/) }); }
     catch { container.textContent = text; }
   };
+  window.createMarkdownCopyButton = (text, label = '复制 Markdown') => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = label;
+    button.addEventListener('click', async () => {
+      try {
+        if (!navigator.clipboard?.writeText) throw new Error('Clipboard API unavailable');
+        await navigator.clipboard.writeText(text);
+      } catch {
+        const input = document.createElement('textarea');
+        input.className = 'sr-only';
+        input.value = text;
+        input.readOnly = true;
+        document.body.append(input);
+        let copied = false;
+        try { input.select(); copied = document.execCommand('copy'); }
+        catch { /* Clipboard may be restricted by browser policy. */ }
+        finally { input.remove(); button.focus(); }
+        if (!copied) { button.textContent = '复制失败，点击重试'; return; }
+      }
+      button.textContent = '已复制';
+    });
+    return button;
+  };
 })();

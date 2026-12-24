@@ -330,6 +330,17 @@ textarea:disabled { color: #aaa; }
 .attachment-file > .file-preview-panel, .document-file > .file-preview-panel { align-self: stretch; min-width: 0; }
 .file-preview-panel { display: block; max-width: 100%; border: 1px solid var(--border); border-radius: 12px; margin: 10px 0; padding: 12px; color: var(--ink); background: #fff; font-size: 14px; white-space: normal; }
 .file-preview-toolbar { display: flex; justify-content: flex-end; margin-bottom: 6px; }
+.message-copy, .message-file > .file-download {
+  background: #fff; color: #555; border: 1px solid var(--border);
+  border-radius: 8px; font-size: 12px; padding: 6px 10px; cursor: pointer;
+}
+.message-copy { margin-top: 10px; }
+.message-copy:hover, .message-file > .file-download:hover:not(:disabled) { background: #f3f3f3; }
+.message-file > .file-download { width: auto; height: auto; min-height: 32px; margin: 3px 0 3px 4px; }
+.message-file > .file-download::before { width: 14px; height: 14px; margin-right: 5px; }
+.message-file:has(> .file-download:not([hidden])) { padding-right: 0; }
+.message-file > .file-download.preview-download { position: static; padding: 5px 9px; border-radius: 8px; }
+.message-file > .file-download.preview-download + .file-preview-panel { width: 100%; }
 .file-preview-notice { display: block; color: #888; font-size: 12px; line-height: 1.6; }
 .file-preview-notice:empty { display: none; }
 .activity-diff-summary .activity-summary { font-size: 14px; color: #333; }
