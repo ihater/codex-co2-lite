@@ -250,6 +250,43 @@ test('only assistant output may read the synthetic visualizations directory; cre
   await assert.rejects(readFilePreview(assistantFileRefs('item', `[Parent](${parent}/hidden.pdf)`, 'key')[0]));
 });
 
+test('linked worktree documents download from the selected Codex reply with their original bytes', async t => {
+  if (process.platform === 'win32') return t.skip('POSIX managed worktree and symlink fixture');
+  const { dir, put, ref } = await fixture(t);
+  const home = await fs.realpath(dir);
+  t.mock.method(os, 'homedir', () => home);
+  const root = path.join(home, '.codex', 'worktrees', 'slot', 'project');
+  const metadata = path.join(home, 'owner-project', '.git', 'worktrees', 'fixture');
+  const docs = path.join(root, 'docs');
+  await fs.mkdir(docs, { recursive: true });
+  await fs.mkdir(metadata, { recursive: true });
+  const marker = path.join(root, '.git');
+  await fs.writeFile(marker, 'gitdir: ' + metadata + '\n');
+  await fs.writeFile(path.join(metadata, 'gitdir'), marker + '\n');
+  const name = '全局分成与决策.md', file = path.join(docs, name);
+  const original = Buffer.from('# 合成决策\r\n\r\n这是测试用原件。\r\n');
+  await fs.writeFile(file, original);
+  const link = source => '[关联需求](<' + source + '>)';
+  const parse = source => assistantFileRefs('reply', link(source), 'fixture-key');
+  const [document] = parse(file);
+  assert.equal(document.name, name);
+  assert.equal(document.label, '关联需求');
+  assert.deepEqual((await readFilePreview(document, { representation: 'original' })).bytes, original);
+  await assert.rejects(readFilePreview(ref(file), { representation: 'original' }));
+  assert.deepEqual(assistantFileRefs('reply', file, 'fixture-key'), []);
+  for (const relative of ['.env.md', '.git/config.md', 'docs/credentials.json', 'docs/secrets.js', 'docs/.cache/note.md']) {
+    assert.deepEqual(parse(path.join(root, relative)), []);
+  }
+  const outside = await put('unrelated.md', original);
+  const symlink = path.join(docs, 'alias.md'), hardlink = path.join(docs, 'hardlink.md');
+  await fs.symlink(outside, symlink);
+  await fs.link(outside, hardlink);
+  await assert.rejects(readFilePreview(parse(symlink)[0], { representation: 'original' }));
+  await assert.rejects(readFilePreview(parse(hardlink)[0], { representation: 'original' }));
+  await fs.rename(path.join(metadata, 'gitdir'), path.join(metadata, 'old-gitdir'));
+  await assert.rejects(readFilePreview(document, { representation: 'original' }));
+});
+
 test('native attachment records project to their own user item; text-only paths and unrelated users grant no file scope', () => {
   const file = '/synthetic/heap.hprof', record = { label: 'heap.hprof', path: file, fsPath: file, privateField: 'never' };
   const turn = { turnId: 'turn', status: 'completed', params: { clientUserMessageId: 'user', input: [{ type: 'text', text: '看附件' }], attachments: [record] }, items: [] };

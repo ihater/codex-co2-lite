@@ -34,7 +34,9 @@ const snapshot = {
       '先运行测试，再检查当前工作区：',
       '```bash\nnpm run lite:test\ngit status --short\n```',
       '> 这是独立预览的演示记录。在下方发送一条消息，即可预览发送和回复。',
-    ].join('\n\n'), files: [{ id: 'a'.repeat(64), name: '脚本目录决策.md', kind: 'markdown' }] },
+      '### 关联需求文档',
+      '- [脚本目录决策](/synthetic/decision.md)',
+    ].join('\n\n'), files: [{ id: 'a'.repeat(64), name: '脚本目录决策.md', kind: 'markdown', label: '脚本目录决策', syntax: 'link', index: 0 }] },
   ],
 };
 

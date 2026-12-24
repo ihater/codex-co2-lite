@@ -37,6 +37,7 @@ Co2 Lite 面向可信内网中的固定协作者：管理员从本机后台选�
 ## 安全决策与边界
 
 - 管理 API 同时校验 loopback socket 与 owner bearer token；访客 WebSocket 和附件读取按 share token 隔离。
+- 助手回复中的明确文档链接可以引用 Codex 管理的 Git worktree。服务只接受注册工作树内的常见文档格式，校验 Git 双向路径和实际文件路径，拒绝隐藏路径、敏感凭据及符号链接或硬链接绕出工作树。原件继续通过该分享的附件 ID 和既有鉴权传输。
 - token 与 E2EE key 使用加密安全随机数生成，token 以恒定时间比较；状态目录为 `0700`，状态和快照文件为 `0600`。
 - 页面只用 DOM `textContent` 渲染会话和管理数据，CSP 禁止外部脚本、框架嵌入和跨源连接。
 - HTTP 只监听 loopback 与选定的 LAN 接口，并校验 `Host`、真实 socket peer 和本机地址，不信任代理头。

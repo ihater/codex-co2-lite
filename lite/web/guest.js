@@ -122,14 +122,15 @@ async function loadAsset(ref, element, generation) {
   } catch {}
 }
 
-function fileDownload(file) {
-  const figure = document.createElement('figure');
-  figure.className = 'message-file';
+function fileDownload(file, inline = false) {
+  const figure = document.createElement(inline ? 'span' : 'figure');
+  figure.className = inline ? 'message-file message-file-inline' : 'message-file';
   const button = document.createElement('button');
   button.type = 'button';
   button.className = 'file-link';
   const name = String(file.name || '附件').replace(/[\/\\\u0000-\u001f\u007f]/g, '_');
-  button.textContent = `下载原件 · ${name}`;
+  button.textContent = `下载原件 · ${file.label || name}`;
+  button.title = name;
   const status = document.createElement('span');
   status.className = 'file-download-status';
   status.setAttribute('role', 'status');
@@ -165,7 +166,7 @@ function scrollToLatest() {
   ui.latest.hidden = true;
 }
 
-function messageBody(value, role) {
+function messageBody(value, role, files, rendered) {
   const body = document.createElement('div');
   body.className = 'message-body';
   if (role === 'activity' || typeof window.renderMarkdown !== 'function') {
@@ -173,7 +174,13 @@ function messageBody(value, role) {
     return body;
   }
   body.classList.add('markdown');
-  window.renderMarkdown(body, value);
+  window.renderMarkdown(body, value, { renderFile(parent, index, syntax) {
+    const file = files.find(ref => ref?.syntax === syntax && ref.index === index && /^[a-f0-9]{64}$/.test(ref.id ?? ''));
+    if (!file) return false;
+    parent.append(fileDownload(file, true));
+    rendered.add(file.id);
+    return true;
+  } });
   for (const code of body.querySelectorAll('pre > code')) {
     const block = code.parentElement;
     const card = document.createElement('div');
@@ -215,7 +222,9 @@ function renderSnapshot(snapshot) {
     const label = document.createElement('p'); label.className = 'message-author';
     label.textContent = role === 'user' ? item.author?.name || '协作者' : role === 'assistant' ? 'Codex' : '执行记录';
     const text = document.createElement('div'); text.className = 'message-text';
-    text.append(messageBody(item.text, role));
+    const files = Array.isArray(item.files) ? item.files : [];
+    const renderedFiles = new Set();
+    text.append(messageBody(item.text, role, files, renderedFiles));
     if (role === 'activity') {
       const details = document.createElement('details');
       details.dataset.itemId = item.id;
@@ -230,8 +239,8 @@ function renderSnapshot(snapshot) {
       const img = document.createElement('img'); img.alt = image.name || '图片'; img.loading = 'lazy';
       figure.append(img); article.append(figure); void loadAsset(image, img, generation);
     }
-    for (const file of item.files || []) {
-      if (/^[a-f0-9]{64}$/.test(file?.id ?? '')) article.append(fileDownload(file));
+    for (const file of files) {
+      if (/^[a-f0-9]{64}$/.test(file?.id ?? '') && !renderedFiles.has(file.id)) article.append(fileDownload(file));
     }
     if (role === 'assistant' && item.phase !== 'commentary' && item.text.trim() && window.createMarkdownCopyButton) {
       const copy = window.createMarkdownCopyButton(item.text);

@@ -45,6 +45,7 @@ body, .composer { background: var(--surface); }
 }
 .message-copy:hover { background: var(--subtle); }
 .file-download-status { display: block; color: var(--secondary); font-size: 12px; }
+.message-file-inline { display: inline-block; margin: 2px 0; vertical-align: middle; }
 
 .composer { padding-top: 10px; }
 .compose-box { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0; background: var(--surface); border: 1px solid #d7dce8; box-shadow: 0 3px 14px #2029520c; }
